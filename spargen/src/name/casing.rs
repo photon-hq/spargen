@@ -110,7 +110,13 @@ fn words(raw: &str) -> Vec<String> {
                 words.push(std::mem::take(&mut current));
             }
             current.push(ch.to_ascii_lowercase());
-            previous_lowercase = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            // A digit carries the case of the run it sits in rather than acting as a
+            // lowercase letter: `M2M` is one acronym (`m2m`, never `m2` + `m`), while
+            // `top10Results` still breaks before `Results`. Letters set the state as
+            // before; only a letter can change which kind of run the word is in.
+            if !ch.is_ascii_digit() {
+                previous_lowercase = ch.is_ascii_lowercase();
+            }
         } else {
             if !current.is_empty() {
                 words.push(std::mem::take(&mut current));
@@ -142,5 +148,25 @@ mod tests {
         // No letters, digits or ASCII symbols: the generic fallback remains.
         assert_eq!(to_pascal_case(""), "Generated");
         assert_eq!(to_pascal_case("日本"), "Generated");
+    }
+
+    #[test]
+    fn digits_inside_acronyms_do_not_split_them() {
+        // A digit inside an uppercase run is part of the acronym, never a boundary.
+        assert_eq!(to_snake_case("M2M"), "m2m");
+        assert_eq!(
+            to_snake_case("getServiceIdentityM2mConfiguration"),
+            "get_service_identity_m2m_configuration"
+        );
+        assert_eq!(to_pascal_case("m2mConfiguration"), "M2mConfiguration");
+        // A digit inside a lowercase run still ends the word at the next uppercase.
+        assert_eq!(to_snake_case("top10Results"), "top10_results");
+        assert_eq!(to_snake_case("version2Response"), "version2_response");
+        // Uppercase runs merge into one word, as before.
+        assert_eq!(to_snake_case("OAuthClient"), "oauthclient");
+        assert_eq!(to_snake_case("ETag"), "etag");
+        // Plain camelCase boundaries are unchanged.
+        assert_eq!(to_snake_case("getAccount"), "get_account");
+        assert_eq!(to_pascal_case("sendMessage"), "SendMessage");
     }
 }
