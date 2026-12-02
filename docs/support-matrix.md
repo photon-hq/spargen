@@ -136,5 +136,10 @@ alter a valid value:
   validation-only keywords (string members that differ in `pattern`, say), is that scalar under
   the union's own name and description; as an enum, every value would match every member.
 * A component name that is already a Rust type name keeps its exact spelling (`OAuthClient`).
+  Other names are split into words at separators and where a lowercase letter meets a capital.
+  A run of capitals joins the word after it (`OAuthClient` → `oauth_client`, `ETag` → `etag`)
+  unless the run holds a digit: then it is an acronym of its own (`M2MClient` → `m2m_client`,
+  `M2mClient`). A digit after lowercase letters stays in their word (`top10Results` →
+  `top10_results`).
 
 Generated output requires `serde_json`'s `float_roundtrip` feature, so numbers are read exactly.
