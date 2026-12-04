@@ -70,9 +70,11 @@ pub use dispatch::{
     attach_auth, build_url, build_url_on, build_url_with_query_string,
     build_url_with_query_string_on, classify_error, classify_error_bytes, classify_error_text,
     decode_success, decode_success_bytes, decode_success_text, decode_text_body, read_error_body,
-    read_success_body, send, unexpected_status, StatusSpec,
+    read_success_body, send, sent_idempotency_key, unexpected_status, StatusSpec,
 };
-pub use error::{Error, ProtocolError, RedirectError, RequestError, TimeoutKind, TransportError};
+pub use error::{
+    Error, ProtocolError, RedirectError, RequestError, TimeoutError, TimeoutKind, TransportError,
+};
 pub use header::{parse_header, require_header, HeaderError, HeaderShape};
 pub use json::{
     check_known_members, deserialize_normalized, integral, is_strict, retained_members, strictly,
@@ -89,7 +91,7 @@ pub use retry::{exponential_backoff, RetryBackend, RetryOutcome, RetryPolicy, Re
 pub use stream::{
     EventStream, Framing, ReconnectPolicy, ReconnectReason, ReconnectWait, StreamError,
 };
-pub use transport::{ExecuteFuture, HttpBackend, ReqwestBackend};
+pub use transport::{ExecuteFuture, HttpBackend, ReqwestBackend, SentIdempotencyKey};
 pub use wasm::{MaybeSend, MaybeSync};
 #[cfg(feature = "xml")]
 pub use xml::{classify_error_xml, decode_success_xml, decode_xml_body, to_xml};

@@ -48,6 +48,21 @@ that retries only transient outcomes is a few lines. The
 [petstore example](https://github.com/getkono/spargen/tree/master/examples/petstore) ships a
 complete `RetryPolicy` driven by a tokio timer.
 
+## Idempotency keys
+
+A caller who retries a failed write needs the `Idempotency-Key` it was sent with
+([draft-ietf-httpapi-idempotency-key-header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)),
+including a key the client generated. `Error::idempotency_key()` returns it for every failure after
+the request was sent: a documented or undocumented error status, an undecodable body, a transport
+failure, a timeout, and an interrupted stream. It is `None` when the request carried no key or
+failed before it was sent. A successful response exposes no key.
+
+`send` records the key of the request it hands to the backend. A backend that adds or replaces the
+key reports the key it sent instead: it inserts a `SentIdempotencyKey` into the response's
+extensions, and on failure returns `TransportError::new(source).with_idempotency_key(key)`.
+reqwest's `wasm32` responses carry no extensions, so on WebAssembly only transport failures and
+timeouts keep the key.
+
 ## Middleware
 
 `MiddlewareBackend` wraps an inner backend with an ordered chain of `Middleware`. Each middleware

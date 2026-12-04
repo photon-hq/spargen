@@ -21,7 +21,10 @@ use reqwest::header::HeaderMap;
 use reqwest::{Request, Response, StatusCode};
 use serde::de::DeserializeOwned;
 
-use crate::{send, unexpected_status, ClientCore, Error, MaybeSend, MaybeSync, TransportError};
+use crate::{
+    send, sent_idempotency_key, unexpected_status, ClientCore, Error, MaybeSend, MaybeSync,
+    TransportError,
+};
 
 /// The failure yielded by a streaming response after its initial HTTP response was accepted.
 pub type StreamError = Error<Infallible>;
@@ -110,9 +113,11 @@ pub struct EventStream<T> {
     reconnect_delay: Option<Duration>,
     reconnect: Option<ReconnectContext>,
     /// The status and headers of the response currently being read, carried by a per-frame
-    /// [`Error::Decode`].
+    /// [`Error::Decode`], and the `Idempotency-Key` its request was sent with, carried by that and
+    /// by an interrupted body.
     status: StatusCode,
     headers: HeaderMap,
+    idempotency_key: Option<String>,
     /// `T` is produced, never consumed; the `fn() -> T` marker keeps `T` from imposing unrelated
     /// auto-trait bounds on the stream.
     _marker: PhantomData<fn() -> T>,
@@ -145,6 +150,7 @@ impl<T> EventStream<T> {
         Self {
             status: response.status(),
             headers: response.headers().clone(),
+            idempotency_key: sent_idempotency_key(&response),
             state: StreamState::Body(Box::pin(response.bytes_stream())),
             buffer: Vec::new(),
             framing,
@@ -173,6 +179,7 @@ impl<T> EventStream<T> {
         Self {
             status: response.status(),
             headers: response.headers().clone(),
+            idempotency_key: sent_idempotency_key(&response),
             state: StreamState::Body(Box::pin(response.bytes_stream())),
             buffer: Vec::new(),
             framing,
@@ -234,7 +241,12 @@ impl<T: DeserializeOwned> Stream for EventStream<T> {
             match next_frame(&mut this.buffer, this.framing, at_eof) {
                 FramePoll::Item { payload, metadata } => {
                     this.apply_metadata(metadata);
-                    let item = deserialize_item::<T>(&payload, this.status, &this.headers);
+                    let item = deserialize_item::<T>(
+                        &payload,
+                        this.status,
+                        &this.headers,
+                        this.idempotency_key.as_deref(),
+                    );
                     if item.is_ok() {
                         if let Some(reconnect) = this.reconnect.as_mut() {
                             reconnect.attempt = 0;
@@ -266,7 +278,10 @@ impl<T: DeserializeOwned> Stream for EventStream<T> {
                         this.buffer.extend_from_slice(&chunk);
                     }
                     Poll::Ready(Some(Err(error))) => {
-                        let error = Error::InterruptedBody(TransportError::new(error));
+                        let error = Error::InterruptedBody(
+                            TransportError::new(error)
+                                .or_idempotency_key(this.idempotency_key.clone()),
+                        );
                         if let Some(error) =
                             this.schedule_reconnect(OwnedReconnectReason::Failure(error))
                         {
@@ -304,6 +319,7 @@ impl<T: DeserializeOwned> Stream for EventStream<T> {
                     Poll::Ready(Ok(response)) => {
                         this.status = response.status();
                         this.headers = response.headers().clone();
+                        this.idempotency_key = sent_idempotency_key(&response);
                         this.state = StreamState::Body(Box::pin(response.bytes_stream()));
                     }
                     Poll::Ready(Err(error)) => {
@@ -658,6 +674,7 @@ fn deserialize_item<T: DeserializeOwned>(
     payload: &[u8],
     status: StatusCode,
     headers: &HeaderMap,
+    idempotency_key: Option<&str>,
 ) -> Result<T, Error<Infallible>> {
     serde_json::from_slice::<T>(payload).map_err(|error| Error::Decode {
         status,
@@ -665,6 +682,7 @@ fn deserialize_item<T: DeserializeOwned>(
         path: error.to_string(),
         body: Bytes::copy_from_slice(payload),
         truncated: false,
+        idempotency_key: idempotency_key.map(str::to_owned),
     })
 }
 
@@ -880,6 +898,7 @@ mod tests {
                 items[0].as_bytes(),
                 reqwest::StatusCode::OK,
                 &reqwest::header::HeaderMap::new(),
+                None,
             );
         assert!(matches!(decoded, Err(Error::Decode { .. })));
     }
@@ -891,6 +910,7 @@ mod tests {
                 br#"{"a":1}"#,
                 reqwest::StatusCode::OK,
                 &reqwest::header::HeaderMap::new(),
+                None,
             );
         assert_eq!(decoded.unwrap(), serde_json::json!({"a": 1}));
     }
@@ -1107,5 +1127,51 @@ mod tests {
             serde_json::json!({"a": 1})
         );
         assert!(poll_ready(stream.next()).is_none());
+    }
+
+    /// A body that delivers one malformed frame, then drops with an I/O error.
+    struct DroppedBody {
+        sent_frame: bool,
+    }
+
+    impl futures_core::Stream for DroppedBody {
+        type Item = Result<bytes::Bytes, std::io::Error>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            if self.sent_frame {
+                return Poll::Ready(Some(Err(std::io::ErrorKind::ConnectionReset.into())));
+            }
+            self.sent_frame = true;
+            Poll::Ready(Some(Ok(bytes::Bytes::from_static(b"not json\n"))))
+        }
+    }
+
+    #[test]
+    fn stream_errors_keep_the_sent_idempotency_key() {
+        let mut response = reqwest::Response::from(
+            http::Response::builder()
+                .status(200)
+                .body(reqwest::Body::wrap_stream(DroppedBody {
+                    sent_frame: false,
+                }))
+                .expect("valid synthetic response"),
+        );
+        response
+            .extensions_mut()
+            .insert(crate::SentIdempotencyKey::new("key-stream"));
+        let mut stream: EventStream<serde_json::Value> =
+            EventStream::new(response, Framing::Ndjson);
+        let decode = poll_ready(stream.next()).unwrap().unwrap_err();
+        assert!(matches!(decode, Error::Decode { .. }), "{decode:?}");
+        assert_eq!(decode.idempotency_key(), Some("key-stream"));
+        let interrupted = poll_ready(stream.next()).unwrap().unwrap_err();
+        assert!(
+            matches!(interrupted, Error::InterruptedBody(_)),
+            "{interrupted:?}"
+        );
+        assert_eq!(interrupted.idempotency_key(), Some("key-stream"));
     }
 }
