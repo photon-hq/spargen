@@ -8,6 +8,7 @@ pub struct ResponseValue<T> {
     status: StatusCode,
     headers: HeaderMap,
     inner: T,
+    idempotency_key: Option<String>,
 }
 
 impl<T> ResponseValue<T> {
@@ -17,7 +18,19 @@ impl<T> ResponseValue<T> {
             status,
             headers,
             inner,
+            idempotency_key: None,
         }
+    }
+
+    /// Keep the `Idempotency-Key` the request was sent with. Set on the documented error body of
+    /// an [`crate::Error::Api`], which [`crate::Error::idempotency_key`] reads.
+    pub(crate) fn with_idempotency_key(mut self, idempotency_key: Option<String>) -> Self {
+        self.idempotency_key = idempotency_key;
+        self
+    }
+
+    pub(crate) fn idempotency_key(&self) -> Option<&str> {
+        self.idempotency_key.as_deref()
     }
 
     /// The response status.
@@ -46,6 +59,7 @@ impl<T> ResponseValue<T> {
             status: self.status,
             headers: self.headers,
             inner: f(self.inner),
+            idempotency_key: self.idempotency_key,
         }
     }
 }

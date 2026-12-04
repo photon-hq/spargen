@@ -80,7 +80,9 @@ the version it emits, and the idioms spargen handles.
   timeout, protocol, redirect, documented API error (typed `E`), undocumented status (raw body
   preserved), decode failure (response status and headers, serde path + capped body), interrupted
   body. `Error::is_transient()` classifies retry-worthy failures so any caller-side retry policy is
-  trivial; spargen ships none.
+  trivial; spargen ships none. Every failure after the request was sent keeps the
+  `Idempotency-Key` it was sent with (`Error::idempotency_key()`), so a caller can retry the same
+  change with the same key. On `wasm32`, only transport failures and timeouts keep it.
 - Spec `title`/`summary`/`description` become rustdoc; `deprecated` becomes `#[deprecated]`.
 
 ### Design guarantees

@@ -824,17 +824,21 @@ pub(crate) fn emit_operation(
                         quote! {
                             if #spec_tokens.matches(status) {
                                 return Err(match #decode {
-                                    Ok(value) => support::Error::Api(support::ResponseValue::new(
-                                        status,
-                                        headers,
-                                        #error_ident::#variant_ident(value),
-                                    )),
+                                    Ok(value) => support::Error::Api(
+                                        support::ResponseValue::new(
+                                            status,
+                                            headers,
+                                            #error_ident::#variant_ident(value),
+                                        )
+                                        .with_idempotency_key(idempotency_key),
+                                    ),
                                     Err(path) => support::Error::Decode {
                                         status,
                                         headers,
                                         path,
                                         body,
                                         truncated,
+                                        idempotency_key,
                                     },
                                 });
                             }
@@ -843,23 +847,27 @@ pub(crate) fn emit_operation(
                     // Documented bodyless error status: the unit variant → `Api`, no body parse.
                     None => quote! {
                         if #spec_tokens.matches(status) {
-                            return Err(support::Error::Api(support::ResponseValue::new(
-                                status,
-                                headers,
-                                #error_ident::#variant_ident,
-                            )));
+                            return Err(support::Error::Api(
+                                support::ResponseValue::new(
+                                    status,
+                                    headers,
+                                    #error_ident::#variant_ident,
+                                )
+                                .with_idempotency_key(idempotency_key),
+                            ));
                         }
                     },
                 }
             });
             quote! {
+                let idempotency_key = support::sent_idempotency_key(&response);
                 let (status, headers, body, truncated) =
                     match support::read_error_body::<#error_ty>(&self.core, response).await {
                         Ok(parts) => parts,
                         Err(error) => return Err(error),
                     };
                 #(#arms)*
-                Err(support::Error::UnexpectedStatus { status, headers, body })
+                Err(support::Error::UnexpectedStatus { status, headers, body, idempotency_key })
             }
         }
     };
@@ -926,6 +934,7 @@ pub(crate) fn emit_operation(
                                         path,
                                         body: body.clone(),
                                         truncated: false,
+                                        idempotency_key: idempotency_key.clone(),
                                     })?;
                                 return Ok(support::ResponseValue::new(
                                     status,
@@ -948,11 +957,17 @@ pub(crate) fn emit_operation(
                 }
             });
             quote! {
+                let idempotency_key = support::sent_idempotency_key(&response);
                 let (status, headers, body) = support::read_success_body(response)
                     .await
                     .map_err(support::Error::widen)?;
                 #(#arms)*
-                Err(support::Error::<#error_ty>::UnexpectedStatus { status, headers, body })
+                Err(support::Error::<#error_ty>::UnexpectedStatus {
+                    status,
+                    headers,
+                    body,
+                    idempotency_key,
+                })
             }
         }
     };
@@ -2547,8 +2562,8 @@ pub(crate) fn emit_support(uses_xml: bool, uses_streams: bool, uses_time: bool) 
 
             pub use auth::{AuthError, AuthKind, AuthScheme, Credential, ExposeSecret, SecretString, TokenFuture, TokenProvider};
             pub use client::{ClientConfig, ClientCore};
-            pub use dispatch::{attach_auth, build_url, build_url_on, build_url_with_query_string, build_url_with_query_string_on, classify_error, classify_error_bytes, classify_error_text, decode_success, decode_success_bytes, decode_success_text, decode_text_body, read_error_body, read_success_body, send, unexpected_status, StatusSpec};
-            pub use error::{Error, ProtocolError, RedirectError, RequestError, TimeoutKind, TransportError};
+            pub use dispatch::{attach_auth, build_url, build_url_on, build_url_with_query_string, build_url_with_query_string_on, classify_error, classify_error_bytes, classify_error_text, decode_success, decode_success_bytes, decode_success_text, decode_text_body, read_error_body, read_success_body, send, sent_idempotency_key, unexpected_status, StatusSpec};
+            pub use error::{Error, ProtocolError, RedirectError, RequestError, TimeoutError, TimeoutKind, TransportError};
             pub use middleware::{Middleware, MiddlewareBackend, Next};
             pub use header::{parse_header, require_header, HeaderError, HeaderShape};
             pub use json::{check_known_members, deserialize_normalized, integral, is_strict, retained_members, strictly};
@@ -2556,7 +2571,7 @@ pub(crate) fn emit_support(uses_xml: bool, uses_streams: bool, uses_time: bool) 
             pub use paginate::{next_link, LinkPaginator};
             pub use response::ResponseValue;
             pub use retry::{exponential_backoff, RetryBackend, RetryOutcome, RetryPolicy, RetryWait};
-            pub use transport::{ExecuteFuture, HttpBackend, ReqwestBackend};
+            pub use transport::{ExecuteFuture, HttpBackend, ReqwestBackend, SentIdempotencyKey};
             pub use wasm::{MaybeSend, MaybeSync};
             #stream_reexport
             #xml_reexport

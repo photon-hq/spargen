@@ -53,7 +53,33 @@ pub trait HttpBackend: MaybeSend + MaybeSync + std::fmt::Debug {
     /// Execute a prepared request, yielding the raw response or a transport failure. A backend that
     /// fails should wrap the originating `reqwest::Error` via [`TransportError::new`] so
     /// [`crate::send`] can reclassify timeouts/redirects/protocol errors into the taxonomy.
+    ///
+    /// A backend that adds or replaces the request's `Idempotency-Key` header reports the key it
+    /// sent: as a [`SentIdempotencyKey`] in the response's extensions, and through
+    /// [`TransportError::with_idempotency_key`] on failure.
     fn execute(&self, request: Request) -> ExecuteFuture<'_>;
+}
+
+/// The `Idempotency-Key` header a request was sent with, recorded in the extensions of the
+/// [`reqwest::Response`] a backend returns, so the errors decoded from that response keep it
+/// ([`crate::Error::idempotency_key`]).
+///
+/// [`crate::send`] records the key of the request it hands to the backend. A backend that adds or
+/// replaces the key inserts this with the key it sent, which takes precedence. reqwest's `wasm32`
+/// responses carry no extensions, so there only transport failures and timeouts keep the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentIdempotencyKey(String);
+
+impl SentIdempotencyKey {
+    /// Record `key` as the `Idempotency-Key` the request was sent with.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    /// The key.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// The default backend: executes requests on a wrapped [`reqwest::Client`]. This is what

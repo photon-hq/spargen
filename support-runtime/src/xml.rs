@@ -11,7 +11,8 @@ use reqwest::Response;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::{ClientCore, Error, ResponseValue, StatusSpec};
+use crate::dispatch::read_body;
+use crate::{sent_idempotency_key, ClientCore, Error, ResponseValue, StatusSpec};
 
 /// Serialize a request body to an XML string. A serialization failure is a request-construction
 /// error (taxonomy #1) — the value has no XML representation — never a panic. The `@name` serde
@@ -35,7 +36,8 @@ where
 {
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await.map_err(Error::from_reqwest)?;
+    let idempotency_key = sent_idempotency_key(&response);
+    let body = read_body(response, idempotency_key.as_deref()).await?;
     match decode_xml_body::<T>(&body) {
         Ok(value) => Ok(ResponseValue::new(status, headers, value)),
         Err(path) => Err(Error::Decode {
@@ -44,6 +46,7 @@ where
             path,
             body,
             truncated: false,
+            idempotency_key,
         }),
     }
 }
@@ -60,6 +63,7 @@ pub async fn classify_error_xml<E>(
 where
     E: DeserializeOwned,
 {
+    let idempotency_key = sent_idempotency_key(&response);
     let (status, headers, body, truncated) = match crate::read_error_body::<E>(core, response).await
     {
         Ok(parts) => parts,
@@ -67,13 +71,16 @@ where
     };
     if documented.iter().any(|spec| spec.matches(status)) {
         match decode_xml_body::<E>(&body) {
-            Ok(value) => Error::Api(ResponseValue::new(status, headers, value)),
+            Ok(value) => Error::Api(
+                ResponseValue::new(status, headers, value).with_idempotency_key(idempotency_key),
+            ),
             Err(path) => Error::Decode {
                 status,
                 headers,
                 path,
                 body,
                 truncated,
+                idempotency_key,
             },
         }
     } else {
@@ -81,6 +88,7 @@ where
             status,
             headers,
             body,
+            idempotency_key,
         }
     }
 }

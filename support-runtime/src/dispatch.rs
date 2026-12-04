@@ -13,7 +13,7 @@ use reqwest::{Request, RequestBuilder, Response, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 
-use crate::{AuthKind, AuthScheme, ClientCore, Credential, Error, ResponseValue};
+use crate::{AuthKind, AuthScheme, ClientCore, Credential, Error, ResponseValue, TransportError};
 
 /// Build a request URL from the base URL and a pre-rendered path plus pre-encoded query
 /// fragments. Paths compile to static segment concatenation — no runtime regex. Non-generic.
@@ -223,11 +223,75 @@ fn credential_mismatch(scheme: &str, kind: &str) -> Error<Infallible> {
 /// a [`crate::TransportError`] wrapping the originating `reqwest::Error`; that error is run back
 /// through [`Error::from_reqwest`] here, so classification is identical to executing directly on the
 /// reqwest client. Non-generic.
+///
+/// The request's `Idempotency-Key` header is recorded on the response
+/// ([`crate::SentIdempotencyKey`]) and on a transport failure, unless the backend reported the key
+/// it sent, so every later error keeps it ([`Error::idempotency_key`]).
 pub async fn send(core: &ClientCore, request: Request) -> Result<Response, Error<Infallible>> {
-    core.backend()
-        .execute(request)
-        .await
-        .map_err(|error| Error::from_reqwest(error.into_source()))
+    let idempotency_key = request
+        .headers()
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
+    match core.backend().execute(request).await {
+        Ok(response) => Ok(record_idempotency_key(response, idempotency_key)),
+        Err(error) => Err(Error::from_transport(
+            error.or_idempotency_key(idempotency_key),
+        )),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_idempotency_key(mut response: Response, idempotency_key: Option<String>) -> Response {
+    let Some(key) = idempotency_key else {
+        return response;
+    };
+    if response
+        .extensions()
+        .get::<crate::SentIdempotencyKey>()
+        .is_none()
+    {
+        response
+            .extensions_mut()
+            .insert(crate::SentIdempotencyKey::new(key));
+    }
+    response
+}
+
+#[cfg(target_arch = "wasm32")]
+fn record_idempotency_key(response: Response, _idempotency_key: Option<String>) -> Response {
+    response
+}
+
+/// The `Idempotency-Key` the request behind `response` was sent with, as [`send`] or the backend
+/// recorded it. Generated code reads it before consuming the body, to keep it on the errors it
+/// builds from that body.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sent_idempotency_key(response: &Response) -> Option<String> {
+    response
+        .extensions()
+        .get::<crate::SentIdempotencyKey>()
+        .map(|key| key.as_str().to_owned())
+}
+
+/// The `Idempotency-Key` the request behind `response` was sent with. Always `None` on `wasm32`,
+/// where reqwest's responses carry no extensions.
+#[cfg(target_arch = "wasm32")]
+pub fn sent_idempotency_key(_response: &Response) -> Option<String> {
+    None
+}
+
+/// Read a whole body. A failure while reading keeps the request's `Idempotency-Key`.
+pub(crate) async fn read_body<E>(
+    response: Response,
+    idempotency_key: Option<&str>,
+) -> Result<Bytes, Error<E>> {
+    response.bytes().await.map_err(|error| {
+        Error::from_transport(
+            TransportError::new(error).or_idempotency_key(idempotency_key.map(str::to_owned)),
+        )
+    })
 }
 
 /// Decode a success response body into `T`, wrapping it with status and headers. Monomorphized once
@@ -241,7 +305,8 @@ where
 {
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await.map_err(Error::from_reqwest)?;
+    let idempotency_key = sent_idempotency_key(&response);
+    let body = read_body(response, idempotency_key.as_deref()).await?;
     match serde_json::from_slice::<T>(&body) {
         Ok(value) => Ok(ResponseValue::new(status, headers, value)),
         Err(error) => Err(Error::Decode {
@@ -250,6 +315,7 @@ where
             path: error.to_string(),
             body,
             truncated: false,
+            idempotency_key,
         }),
     }
 }
@@ -266,7 +332,8 @@ where
 {
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await.map_err(Error::from_reqwest)?;
+    let idempotency_key = sent_idempotency_key(&response);
+    let body = read_body(response, idempotency_key.as_deref()).await?;
     match decode_text_body::<T>(&body) {
         Ok(value) => Ok(ResponseValue::new(status, headers, value)),
         Err(path) => Err(Error::Decode {
@@ -275,6 +342,7 @@ where
             path,
             body,
             truncated: false,
+            idempotency_key,
         }),
     }
 }
@@ -286,7 +354,8 @@ pub async fn decode_success_bytes(
 ) -> Result<ResponseValue<Bytes>, Error<Infallible>> {
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await.map_err(Error::from_reqwest)?;
+    let idempotency_key = sent_idempotency_key(&response);
+    let body = read_body(response, idempotency_key.as_deref()).await?;
     Ok(ResponseValue::new(status, headers, body))
 }
 
@@ -310,7 +379,8 @@ pub async fn read_success_body(
 ) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, Bytes), Error<Infallible>> {
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await.map_err(Error::from_reqwest)?;
+    let idempotency_key = sent_idempotency_key(&response);
+    let body = read_body(response, idempotency_key.as_deref()).await?;
     Ok((status, headers, body))
 }
 
@@ -325,7 +395,8 @@ pub async fn read_error_body<E>(
 ) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, Bytes, bool), Error<E>> {
     let status = response.status();
     let headers = response.headers().clone();
-    let (body, truncated) = read_capped(core, response).await?;
+    let idempotency_key = sent_idempotency_key(&response);
+    let (body, truncated) = read_capped(core, response, idempotency_key.as_deref()).await?;
     Ok((status, headers, body, truncated))
 }
 
@@ -366,17 +437,22 @@ where
 {
     let status = response.status();
     let headers = response.headers().clone();
-    match read_capped(core, response).await {
+    let idempotency_key = sent_idempotency_key(&response);
+    match read_capped(core, response, idempotency_key.as_deref()).await {
         Ok((body, truncated)) => {
             if documented.iter().any(|spec| spec.matches(status)) {
                 match serde_json::from_slice::<E>(&body) {
-                    Ok(value) => Error::Api(ResponseValue::new(status, headers, value)),
+                    Ok(value) => Error::Api(
+                        ResponseValue::new(status, headers, value)
+                            .with_idempotency_key(idempotency_key),
+                    ),
                     Err(error) => Error::Decode {
                         status,
                         headers,
                         path: error.to_string(),
                         body,
                         truncated,
+                        idempotency_key,
                     },
                 }
             } else {
@@ -384,6 +460,7 @@ where
                     status,
                     headers,
                     body,
+                    idempotency_key,
                 }
             }
         }
@@ -402,17 +479,22 @@ where
 {
     let status = response.status();
     let headers = response.headers().clone();
-    match read_capped(core, response).await {
+    let idempotency_key = sent_idempotency_key(&response);
+    match read_capped(core, response, idempotency_key.as_deref()).await {
         Ok((body, truncated)) => {
             if documented.iter().any(|spec| spec.matches(status)) {
                 match decode_text_body::<E>(&body) {
-                    Ok(value) => Error::Api(ResponseValue::new(status, headers, value)),
+                    Ok(value) => Error::Api(
+                        ResponseValue::new(status, headers, value)
+                            .with_idempotency_key(idempotency_key),
+                    ),
                     Err(path) => Error::Decode {
                         status,
                         headers,
                         path,
                         body,
                         truncated,
+                        idempotency_key,
                     },
                 }
             } else {
@@ -420,6 +502,7 @@ where
                     status,
                     headers,
                     body,
+                    idempotency_key,
                 }
             }
         }
@@ -435,15 +518,19 @@ pub async fn classify_error_bytes(
 ) -> Error<Bytes> {
     let status = response.status();
     let headers = response.headers().clone();
-    match read_capped(core, response).await {
+    let idempotency_key = sent_idempotency_key(&response);
+    match read_capped(core, response, idempotency_key.as_deref()).await {
         Ok((body, _truncated)) => {
             if documented.iter().any(|spec| spec.matches(status)) {
-                Error::Api(ResponseValue::new(status, headers, body))
+                Error::Api(
+                    ResponseValue::new(status, headers, body).with_idempotency_key(idempotency_key),
+                )
             } else {
                 Error::UnexpectedStatus {
                     status,
                     headers,
                     body,
+                    idempotency_key,
                 }
             }
         }
@@ -456,19 +543,25 @@ pub async fn classify_error_bytes(
 pub async fn unexpected_status<E>(core: &ClientCore, response: Response) -> Error<E> {
     let status = response.status();
     let headers = response.headers().clone();
-    match read_capped(core, response).await {
+    let idempotency_key = sent_idempotency_key(&response);
+    match read_capped(core, response, idempotency_key.as_deref()).await {
         Ok((body, _truncated)) => Error::UnexpectedStatus {
             status,
             headers,
             body,
+            idempotency_key,
         },
         Err(error) => error,
     }
 }
 
-async fn read_capped<E>(core: &ClientCore, response: Response) -> Result<(Bytes, bool), Error<E>> {
+async fn read_capped<E>(
+    core: &ClientCore,
+    response: Response,
+    idempotency_key: Option<&str>,
+) -> Result<(Bytes, bool), Error<E>> {
     let cap = core.config().max_error_body;
-    let bytes = response.bytes().await.map_err(Error::from_reqwest)?;
+    let bytes = read_body(response, idempotency_key).await?;
     if bytes.len() <= cap {
         Ok((bytes, false))
     } else {
@@ -877,6 +970,7 @@ mod tests {
     fn dispatch_success(
         response: reqwest::Response,
     ) -> Result<ResponseValue<SuccessEnum>, Error<Infallible>> {
+        let idempotency_key = sent_idempotency_key(&response);
         let (status, headers, body) = poll_ready(read_success_body(response))?;
         if StatusSpec::Exact(200).matches(status) {
             let value =
@@ -886,6 +980,7 @@ mod tests {
                     path: error.to_string(),
                     body: body.clone(),
                     truncated: false,
+                    idempotency_key: idempotency_key.clone(),
                 })?;
             return Ok(ResponseValue::new(
                 status,
@@ -901,6 +996,7 @@ mod tests {
                     path: error.to_string(),
                     body: body.clone(),
                     truncated: false,
+                    idempotency_key: idempotency_key.clone(),
                 })?;
             return Ok(ResponseValue::new(
                 status,
@@ -912,6 +1008,7 @@ mod tests {
             status,
             headers,
             body,
+            idempotency_key,
         })
     }
 
@@ -963,6 +1060,7 @@ mod tests {
     /// `UnexpectedStatus`.
     fn dispatch_error(response: reqwest::Response) -> Error<ApiError> {
         let core = core();
+        let idempotency_key = sent_idempotency_key(&response);
         let (status, headers, body, truncated) =
             match poll_ready(read_error_body::<ApiError>(&core, response)) {
                 Ok(parts) => parts,
@@ -970,33 +1068,33 @@ mod tests {
             };
         if StatusSpec::Exact(409).matches(status) {
             return match serde_json::from_slice::<Conflict>(&body) {
-                Ok(value) => Error::Api(ResponseValue::new(
-                    status,
-                    headers,
-                    ApiError::Status409(value),
-                )),
+                Ok(value) => Error::Api(
+                    ResponseValue::new(status, headers, ApiError::Status409(value))
+                        .with_idempotency_key(idempotency_key),
+                ),
                 Err(error) => Error::Decode {
                     status,
                     headers,
                     path: error.to_string(),
                     body,
                     truncated,
+                    idempotency_key,
                 },
             };
         }
         if StatusSpec::Range(4).matches(status) {
             return match serde_json::from_slice::<ClientError>(&body) {
-                Ok(value) => Error::Api(ResponseValue::new(
-                    status,
-                    headers,
-                    ApiError::Status4xx(value),
-                )),
+                Ok(value) => Error::Api(
+                    ResponseValue::new(status, headers, ApiError::Status4xx(value))
+                        .with_idempotency_key(idempotency_key),
+                ),
                 Err(error) => Error::Decode {
                     status,
                     headers,
                     path: error.to_string(),
                     body,
                     truncated,
+                    idempotency_key,
                 },
             };
         }
@@ -1004,6 +1102,7 @@ mod tests {
             status,
             headers,
             body,
+            idempotency_key,
         }
     }
 
@@ -1087,5 +1186,250 @@ mod tests {
         ))
         .unwrap_err();
         assert!(matches!(error, Error::Decode { status, .. } if status == 200));
+    }
+
+    use std::pin::Pin;
+
+    use super::{send, sent_idempotency_key};
+    use crate::{ExecuteFuture, HttpBackend, SentIdempotencyKey, TimeoutKind, TransportError};
+
+    /// A backend that answers every request with a canned response, optionally reporting the
+    /// `Idempotency-Key` it sent as a backend that adds or replaces the key does.
+    #[derive(Debug)]
+    struct RespondingBackend {
+        status: u16,
+        body: &'static str,
+        reported_key: Option<&'static str>,
+    }
+
+    impl HttpBackend for RespondingBackend {
+        fn execute(&self, _request: reqwest::Request) -> ExecuteFuture<'_> {
+            let mut response = json_response(self.status, self.body);
+            if let Some(key) = self.reported_key {
+                response
+                    .extensions_mut()
+                    .insert(SentIdempotencyKey::new(key));
+            }
+            Box::pin(async move { Ok(response) })
+        }
+    }
+
+    /// A backend whose every request fails before a response arrives.
+    #[derive(Debug)]
+    struct FailingBackend {
+        error: fn() -> reqwest::Error,
+        reported_key: Option<&'static str>,
+    }
+
+    impl HttpBackend for FailingBackend {
+        fn execute(&self, _request: reqwest::Request) -> ExecuteFuture<'_> {
+            let error = TransportError::new((self.error)());
+            let error = match self.reported_key {
+                Some(key) => error.with_idempotency_key(key),
+                None => error,
+            };
+            Box::pin(async move { Err(error) })
+        }
+    }
+
+    /// A response body that fails with an I/O timeout, which reqwest reports as a timeout.
+    struct TimedOutBody;
+
+    impl futures_core::Stream for TimedOutBody {
+        type Item = Result<bytes::Bytes, std::io::Error>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(Some(Err(std::io::ErrorKind::TimedOut.into())))
+        }
+    }
+
+    fn timed_out_response() -> reqwest::Response {
+        raw_response(200, reqwest::Body::wrap_stream(TimedOutBody))
+    }
+
+    fn timeout_error() -> reqwest::Error {
+        let error = poll_ready(timed_out_response().bytes()).unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+        error
+    }
+
+    fn connection_error() -> reqwest::Error {
+        reqwest::Client::new()
+            .get("http://[::1")
+            .build()
+            .unwrap_err()
+    }
+
+    fn core_with(backend: impl HttpBackend + 'static) -> ClientCore {
+        ClientCore::with_backend(Arc::new(backend), "https://example.com").unwrap()
+    }
+
+    fn keyed_post(core: &ClientCore, key: &str) -> reqwest::Request {
+        core.http()
+            .post("https://example.com/widgets")
+            .header("Idempotency-Key", key)
+            .body("{}")
+            .build()
+            .unwrap()
+    }
+
+    fn send_and_classify(core: &ClientCore, request: reqwest::Request) -> Error<Conflict> {
+        let response = poll_ready(send(core, request)).unwrap();
+        poll_ready(classify_error::<Conflict>(
+            core,
+            response,
+            &[StatusSpec::Exact(409), StatusSpec::Exact(502)],
+        ))
+    }
+
+    #[test]
+    fn http_error_responses_keep_the_sent_idempotency_key() {
+        let core = core_with(RespondingBackend {
+            status: 409,
+            body: r#"{"conflict":"in progress"}"#,
+            reported_key: None,
+        });
+        let error = send_and_classify(&core, keyed_post(&core, "key-409"));
+        assert!(matches!(error, Error::Api(_)), "{error:?}");
+        assert_eq!(error.idempotency_key(), Some("key-409"));
+
+        let core = core_with(RespondingBackend {
+            status: 502,
+            body: "<html>bad gateway</html>",
+            reported_key: None,
+        });
+        let error = send_and_classify(&core, keyed_post(&core, "key-502"));
+        assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+        assert_eq!(error.idempotency_key(), Some("key-502"));
+
+        let core = core_with(RespondingBackend {
+            status: 503,
+            body: "",
+            reported_key: None,
+        });
+        let error = send_and_classify(&core, keyed_post(&core, "key-503"));
+        assert!(matches!(error, Error::UnexpectedStatus { .. }), "{error:?}");
+        assert_eq!(error.idempotency_key(), Some("key-503"));
+    }
+
+    #[test]
+    fn generated_status_dispatch_keeps_the_sent_idempotency_key() {
+        let core = core_with(RespondingBackend {
+            status: 409,
+            body: r#"{"conflict":"dup"}"#,
+            reported_key: None,
+        });
+        let response = poll_ready(send(&core, keyed_post(&core, "key-enum"))).unwrap();
+        let error = dispatch_error(response);
+        assert!(matches!(error, Error::Api(_)), "{error:?}");
+        assert_eq!(error.idempotency_key(), Some("key-enum"));
+
+        let core = core_with(RespondingBackend {
+            status: 201,
+            body: r#"{"id":1}"#,
+            reported_key: None,
+        });
+        let response = poll_ready(send(&core, keyed_post(&core, "key-201"))).unwrap();
+        let error = dispatch_success(response).unwrap_err();
+        assert!(matches!(error, Error::UnexpectedStatus { .. }), "{error:?}");
+        assert_eq!(error.idempotency_key(), Some("key-201"));
+    }
+
+    #[test]
+    fn transport_errors_and_timeouts_keep_the_sent_idempotency_key() {
+        let core = core_with(FailingBackend {
+            error: connection_error,
+            reported_key: None,
+        });
+        let error = poll_ready(send(&core, keyed_post(&core, "key-transport"))).unwrap_err();
+        assert!(matches!(error, Error::Transport(_)), "{error:?}");
+        assert_eq!(error.idempotency_key(), Some("key-transport"));
+
+        let core = core_with(FailingBackend {
+            error: timeout_error,
+            reported_key: None,
+        });
+        let error = poll_ready(send(&core, keyed_post(&core, "key-timeout"))).unwrap_err();
+        assert!(
+            matches!(&error, Error::Timeout(timeout) if timeout.kind() == TimeoutKind::Total),
+            "{error:?}"
+        );
+        assert_eq!(error.idempotency_key(), Some("key-timeout"));
+    }
+
+    #[test]
+    fn a_body_that_times_out_keeps_the_sent_idempotency_key() {
+        let mut response = timed_out_response();
+        response
+            .extensions_mut()
+            .insert(SentIdempotencyKey::new("key-body"));
+        let error = poll_ready(decode_success::<Created>(&core(), response)).unwrap_err();
+        assert!(matches!(error, Error::Timeout(_)), "{error:?}");
+        assert_eq!(error.idempotency_key(), Some("key-body"));
+    }
+
+    #[test]
+    fn a_key_the_backend_reports_takes_precedence() {
+        let core = core_with(RespondingBackend {
+            status: 409,
+            body: r#"{"conflict":"dup"}"#,
+            reported_key: Some("key-from-backend"),
+        });
+        let error = send_and_classify(&core, keyed_post(&core, "key-from-request"));
+        assert_eq!(error.idempotency_key(), Some("key-from-backend"));
+
+        let core = core_with(FailingBackend {
+            error: timeout_error,
+            reported_key: Some("key-from-backend"),
+        });
+        let error = poll_ready(send(&core, keyed_post(&core, "key-from-request"))).unwrap_err();
+        assert_eq!(error.idempotency_key(), Some("key-from-backend"));
+    }
+
+    #[test]
+    fn requests_without_a_key_report_none() {
+        let core = core_with(RespondingBackend {
+            status: 409,
+            body: r#"{"conflict":"dup"}"#,
+            reported_key: None,
+        });
+        let request = core
+            .http()
+            .post("https://example.com/widgets")
+            .header("Idempotency-Key", "")
+            .build()
+            .unwrap();
+        let response = poll_ready(send(&core, request)).unwrap();
+        assert_eq!(sent_idempotency_key(&response), None);
+        let error = poll_ready(classify_error::<Conflict>(
+            &core,
+            response,
+            &[StatusSpec::Exact(409)],
+        ));
+        assert_eq!(error.idempotency_key(), None);
+
+        let core = core_with(FailingBackend {
+            error: timeout_error,
+            reported_key: None,
+        });
+        let request = core
+            .http()
+            .get("https://example.com/widgets")
+            .build()
+            .unwrap();
+        let error = poll_ready(send(&core, request)).unwrap_err();
+        assert_eq!(error.idempotency_key(), None);
+    }
+
+    #[test]
+    fn successful_responses_expose_no_idempotency_key() {
+        let core = core_with(RespondingBackend {
+            status: 200,
+            body: r#"{"id":7}"#,
+            reported_key: None,
+        });
+        let response = poll_ready(send(&core, keyed_post(&core, "key-ok"))).unwrap();
+        let value = poll_ready(decode_success::<Created>(&core, response)).unwrap();
+        assert_eq!(value.idempotency_key(), None);
     }
 }
