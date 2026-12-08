@@ -119,7 +119,9 @@ alter a valid value:
   only if no variant matches exactly takes the variant that keeps the most of the value. When
   variants pin a required property to one value (`const`, or an `enum` of one value, such as
   `platform: "sms"`), the variants whose values the input carries are read first, the same way;
-  the other variants (such as an open fallback) are read only if none of those reads it.
+  the other variants (such as an open fallback) are read only if none of those reads it. Such a
+  union serializes a value only when this decoding accepts it, so a variant with an optional or
+  nullable member that the value omits doesn't make it ambiguous.
 * A string enum of two or more values that a response can carry is open: besides the listed
   values it has an `Unknown(String)` variant (`Unknown<n>` if the contract lists a value named
   `Unknown`) holding any other string, which serializes back unchanged; `as_str` gives the wire

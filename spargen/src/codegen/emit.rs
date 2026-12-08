@@ -3264,8 +3264,21 @@ fn emit_type_def(
                             }
                         }
                     };
-                    let serialize_impl = union_serialize_impl(
-                        ident,
+                    // A keyed union encodes a value only when its own decoding accepts it, so the
+                    // constants choose the variant on both sides. Counting the variants a value
+                    // fits without them would also count one whose constant differs.
+                    let ser_body = if keyed {
+                        quote! {
+                                let value = match self {
+                                    #(#ser_arms),*
+                                };
+                                if <Self as serde::Deserialize>::deserialize(value.clone()).is_ok() {
+                                    value.serialize(serializer)
+                                } else {
+                                    Err(serde::ser::Error::custom(#ser_error))
+                                }
+                        }
+                    } else {
                         quote! {
                                 let value = match self {
                                     #(#ser_arms),*
@@ -3284,9 +3297,9 @@ fn emit_type_def(
                                 } else {
                                     Err(serde::ser::Error::custom(#ser_error))
                                 }
-                        },
-                        &constraint_checks,
-                    );
+                        }
+                    };
+                    let serialize_impl = union_serialize_impl(ident, ser_body, &constraint_checks);
                     quote! {
                         #docs
                         #deprecated
