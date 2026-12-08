@@ -1089,6 +1089,27 @@ fn constant_keyed_variants_win_over_an_open_fallback() {
 }
 
 #[test]
+fn a_constant_keyed_one_of_encodes_what_it_decodes() {
+    use basic_client::types::SecretReveal;
+    for json in [
+        serde_json::json!({"alreadyRevealed": true}),
+        serde_json::json!({"alreadyRevealed": false, "secret": "s"}),
+        serde_json::json!({"alreadyRevealed": false, "secret": null}),
+    ] {
+        let reveal: SecretReveal = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&reveal).unwrap(), json);
+    }
+    let revealed: SecretReveal =
+        serde_json::from_value(serde_json::json!({"alreadyRevealed": true, "addedLater": 1}))
+            .unwrap();
+    assert!(matches!(revealed, SecretReveal::SecretAlreadyRevealed(_)));
+    assert_eq!(
+        serde_json::to_value(&revealed).unwrap(),
+        serde_json::json!({"alreadyRevealed": true})
+    );
+}
+
+#[test]
 fn a_type_array_of_scalars_and_null_is_a_nullable_union() {
     use basic_client::types::MixedCode;
     for json in [serde_json::json!(7), serde_json::json!("seven"), serde_json::Value::Null] {
@@ -2727,6 +2748,26 @@ components:
       anyOf:
         - $ref: "#/components/schemas/SmsPost"
         - $ref: "#/components/schemas/UnknownPost"
+    # A oneOf keyed by a boolean constant whose other variant has a required nullable member. A
+    # value of the first variant also reads as the second (a missing `Option` is `None`), so
+    # encoding must choose the variant by the constant, as decoding does.
+    SecretAlreadyRevealed:
+      type: object
+      additionalProperties: false
+      required: [alreadyRevealed]
+      properties:
+        alreadyRevealed: { type: boolean, const: true }
+    SecretRevealed:
+      type: object
+      additionalProperties: false
+      required: [alreadyRevealed, secret]
+      properties:
+        alreadyRevealed: { type: boolean, const: false }
+        secret: { type: [string, "null"] }
+    SecretReveal:
+      oneOf:
+        - $ref: "#/components/schemas/SecretAlreadyRevealed"
+        - $ref: "#/components/schemas/SecretRevealed"
     # A type array of several scalars and null: a nullable union of the scalars.
     MixedCode:
       type: [integer, string, "null"]
