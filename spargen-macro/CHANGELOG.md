@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/photon-hq/spargen/compare/spargen-macro-v0.2.2...spargen-macro-v0.3.0) - 2026-12-09
+
+### Added
+
+- [**breaking**] split Config into Spec and Build, and add `spargen deps`
+- [**breaking**] give Report, Outcome and Diagnostic a usable public shape
+- [**breaking**] enforce generated runtime dependency contracts
+- *(oas)* complete OpenAPI 3.1 and 3.2 conformance
+- *(macro)* spargen-macro proc-macro crate with generate_api!
+
+### Fixed
+
+- *(release)* finalize macro trusted publishing
+- *(codegen)* silence inline blocking cfg warnings
+
+### Other
+
+- correct the claims the code contradicts
+- [**breaking**] restrict generation to compile-time Rust APIs
+- release v0.2.2
+- *(release)* fix macro changelog comparison
+- release v0.2.1
+- release v0.2.0
+
 ## [0.2.1](https://github.com/getkono/spargen/compare/spargen-v0.2.0...spargen-macro-v0.2.1) - 2026-07-20
 
 ### Fixed
