@@ -120,6 +120,36 @@ paths: {}
     );
 }
 
+/// Runtime floors whose exact release is yanked, with the lowest release Cargo resolves them to.
+///
+/// Cargo never selects a yanked version for a new lockfile, so a direct-minimal resolution of
+/// such a floor lands on the next release. The floor itself stays: the declared requirement still
+/// resolves, and existing lockfiles keep the yanked release.
+const YANKED_FLOORS: [(&str, &str, &str); 1] = [
+    // serde, serde_core and serde_derive 1.0.229 were yanked when 1.0.230 corrected serde's
+    // declared rust-version to match serde_derive's (serde-rs/serde#3140).
+    ("serde", "1.0.229", "1.0.230"),
+];
+
+fn declared_requirement<'a>(manifest: &'a toml::Value, name: &str) -> Option<&'a str> {
+    fn requirement<'a>(dependencies: &'a toml::Value, name: &str) -> Option<&'a str> {
+        let dependency = dependencies.get(name)?;
+        dependency
+            .as_str()
+            .or_else(|| dependency.get("version")?.as_str())
+    }
+    manifest
+        .get("dependencies")
+        .and_then(|dependencies| requirement(dependencies, name))
+        .or_else(|| {
+            manifest
+                .get("target")?
+                .as_table()?
+                .values()
+                .find_map(|target| requirement(target.get("dependencies")?, name))
+        })
+}
+
 #[test]
 #[ignore = "nightly direct-minimal-versions proof; run by the runtime-dependencies CI job"]
 fn runtime_dependency_floors_compile_with_direct_minimal_versions() {
@@ -145,10 +175,12 @@ fn runtime_dependency_floors_compile_with_direct_minimal_versions() {
         "direct-minimal lockfile generation failed"
     );
 
+    let manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(out.join("Cargo.toml")).unwrap()).unwrap();
     let lock: toml::Value =
         toml::from_str(&std::fs::read_to_string(out.join("Cargo.lock")).unwrap()).unwrap();
     let packages = lock["package"].as_array().unwrap();
-    for (name, expected) in [
+    let floors = [
         ("bytes", "1.12.1"),
         ("futures-core", "0.3.32"),
         ("quick-xml", "0.41.0"),
@@ -159,13 +191,29 @@ fn runtime_dependency_floors_compile_with_direct_minimal_versions() {
         ("time", "0.3.55"),
         ("tokio", "1.53.1"),
         ("uuid", "1.24.0"),
-    ] {
+    ];
+    for (name, floor, _) in YANKED_FLOORS {
+        assert!(
+            floors.contains(&(name, floor)),
+            "yanked-floor entry {name} {floor} names no current floor"
+        );
+    }
+    for (name, floor) in floors {
+        assert_eq!(
+            declared_requirement(&manifest, name),
+            Some(floor),
+            "the fixture must declare {name} at its floor"
+        );
+        let expected = YANKED_FLOORS
+            .iter()
+            .find(|(yanked, yanked_floor, _)| *yanked == name && *yanked_floor == floor)
+            .map_or(floor, |(_, _, resolved)| *resolved);
         assert!(
             packages.iter().any(|package| {
                 package["name"].as_str() == Some(name)
                     && package["version"].as_str() == Some(expected)
             }),
-            "direct-minimal lock must select {name} {expected}"
+            "direct-minimal lock must select {name} {expected} for the floor {floor}"
         );
     }
 

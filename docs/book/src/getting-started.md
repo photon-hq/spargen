@@ -76,6 +76,10 @@ requirement that could resolve below these versions or beyond the next semver br
 | `time = "0.3.55"` | `formatting`, `parsing` | Only when an enabled date/date-time mapping is actually emitted |
 | `tokio = "1.53.1"` | `rt`; optional and native-only | Only when your package declares the generated `blocking` feature |
 
+serde 1.0.229 was yanked when 1.0.230 corrected its declared rust-version, so Cargo resolves the
+`serde = "1.0.229"` floor to 1.0.230 in a new lockfile, and that is the version the floor test
+compiles.
+
 The audit happens during both `build.rs` and proc-macro expansion and fails compilation with
 `E023` before generated output is accepted. Cargo cannot add spec-derived features after it has
 resolved dependencies: build scripts and proc macros run later in the compilation. Spargen
