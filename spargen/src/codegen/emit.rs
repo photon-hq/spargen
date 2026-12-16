@@ -2324,19 +2324,20 @@ fn setter_idents(
         .collect()
 }
 
-/// The path parameters an operation's `…Path` struct carries, in the order the URL template names
-/// them.
+/// The path parameters an operation's `…Path` struct carries, each once, in the order the URL
+/// template first names them.
 fn path_struct_params(operation: &Operation) -> Vec<&crate::ir::Parameter> {
+    let mut seen = std::collections::HashSet::new();
     operation
         .path
         .segments
         .iter()
         .filter_map(|segment| match segment {
-            PathSegment::Param(name) => operation
+            PathSegment::Param(name) if seen.insert(name) => operation
                 .params
                 .iter()
                 .find(|param| param.location == ParamLoc::Path && &param.name == name),
-            PathSegment::Literal(_) => None,
+            PathSegment::Param(_) | PathSegment::Literal(_) => None,
         })
         .collect()
 }

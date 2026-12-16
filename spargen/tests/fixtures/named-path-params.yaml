@@ -32,6 +32,15 @@ paths:
         - { name: orgId, in: path, required: true, schema: { type: string } }
       responses:
         '204': { description: Found }
+  /orgs/{orgId}/copies/{orgId}/items/{itemId}:
+    # A placeholder the template repeats is still one field.
+    get:
+      operationId: getCopiedItem
+      parameters:
+        - { name: itemId, in: path, required: true, schema: { type: string } }
+        - { name: orgId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Found }
   /orgs/{orgId}/items/{itemId}/notes/{type}/{path}:
     delete:
       operationId: deleteNote

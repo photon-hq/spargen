@@ -1,7 +1,10 @@
 
 #[cfg(test)]
 mod named_path_params_tests {
-    use super::{types, Client, DeleteNotePath, ExecuteFuture, GetItemParams, GetItemPath, HttpBackend, ReplaceItemPath};
+    use super::{
+        types, Client, DeleteNotePath, ExecuteFuture, GetCopiedItemPath, GetItemParams, GetItemPath,
+        HttpBackend, ReplaceItemPath,
+    };
     use std::future::Future;
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Waker};
@@ -56,6 +59,14 @@ mod named_path_params_tests {
         assert_eq!(
             sent(&backend, client.delete_note(path)),
             "https://example.test/orgs/o/items/i/notes/t/p"
+        );
+        let path = GetCopiedItemPath {
+            org_id: "o".to_owned(),
+            item_id: "i".to_owned(),
+        };
+        assert_eq!(
+            sent(&backend, client.get_copied_item(path)),
+            "https://example.test/orgs/o/copies/o/items/i"
         );
     }
 
