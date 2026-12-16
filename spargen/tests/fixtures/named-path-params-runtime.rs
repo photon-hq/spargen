@@ -3,7 +3,7 @@
 mod named_path_params_tests {
     use super::{
         types, Client, DeleteNotePath, ExecuteFuture, GetCopiedItemPath, GetItemParams, GetItemPath,
-        HttpBackend, ReplaceItemPath,
+        GetPairPath, HttpBackend, ListItemLinksPath, ReplaceItemPath,
     };
     use std::future::Future;
     use std::sync::{Arc, Mutex};
@@ -67,6 +67,25 @@ mod named_path_params_tests {
         assert_eq!(
             sent(&backend, client.get_copied_item(path)),
             "https://example.test/orgs/o/copies/o/items/i"
+        );
+        // The path's itemId never stands in for the required query argument of the same name.
+        let path = ListItemLinksPath {
+            org_id: "o".to_owned(),
+            item_id: "path-item".to_owned(),
+        };
+        assert_eq!(
+            sent(&backend, client.list_item_links(path, "query-item".to_owned())),
+            "https://example.test/orgs/o/items/path-item/links?itemId=query-item"
+        );
+        // Two path parameters of one Rust spelling are two fields, the second disambiguated.
+        let path = GetPairPath {
+            org_id: "o".to_owned(),
+            pair_id: "camel".to_owned(),
+            pair_id_fc5f0205: "snake".to_owned(),
+        };
+        assert_eq!(
+            sent(&backend, client.get_pair(path)),
+            "https://example.test/orgs/o/pairs/camel/snake"
         );
     }
 

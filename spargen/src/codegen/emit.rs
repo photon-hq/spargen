@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     AdditionalProps, Api, ApiKeyLoc, DisjointFeature, Docs, ErrorShape, Field, HttpScheme,
-    JsonCategory, MediaType, Operation, ParamLoc, PathSegment, Prim, ScalarRepr, ScalarValue,
-    SecurityScheme, SuccessShape, Ty, TypeDef, TypeId, TypeKind, UnionMode, UnionStrategy,
+    JsonCategory, MediaType, Operation, ParamLoc, Prim, ScalarRepr, ScalarValue, SecurityScheme,
+    SuccessShape, Ty, TypeDef, TypeId, TypeKind, UnionMode, UnionStrategy,
 };
 use crate::name::{Names, OperationBindings};
 
@@ -371,7 +371,7 @@ pub(crate) fn emit_operation(
                 }
             };
             if param.required {
-                let ident = param_ident(param, crate::name::IdentRole::Param);
+                let ident = required_param_binding(operation, names, param);
                 if param.ty.nullable {
                     Some(quote! {
                         if #ident.as_deref().is_some_and(|value| value != #value) {
@@ -404,13 +404,12 @@ pub(crate) fn emit_operation(
         .collect();
     let path_init = operation.path.raw.clone();
     let path_destructure = names.path_structs.get(&operation.id).map(|path_struct| {
-        let fields = path_struct_params(operation).into_iter().map(|param| {
-            let field = escaped_token(&param.name, crate::name::IdentRole::Field);
-            let local = param_ident(param, crate::name::IdentRole::Param);
-            if field == local {
-                quote! { #field }
+        let fields = names.path_struct_fields[&operation.id].iter().map(|field| {
+            let (name, local) = (&field.field, &field.local);
+            if name == local {
+                quote! { #name }
             } else {
-                quote! { #field: #local }
+                quote! { #name: #local }
             }
         });
         quote! { let #path_struct { #(#fields),* } = #path_binding; }
@@ -421,7 +420,7 @@ pub(crate) fn emit_operation(
         .filter(|param| param.location == ParamLoc::Path)
         .map(|param| {
             let placeholder = format!("{{{}}}", param.name);
-            let ident = param_ident(param, crate::name::IdentRole::Param);
+            let ident = required_param_binding(operation, names, param);
             let value = param_value_tokens(param, quote! { &#ident });
             quote! {
                 #path_binding = #path_binding.replace(#placeholder, &#value);
@@ -1934,6 +1933,27 @@ fn param_ident(param: &crate::ir::Parameter, role: crate::name::IdentRole) -> pr
     escaped_token(&param.name, role)
 }
 
+/// The method-body binding that holds a required parameter's value: the positional argument, or
+/// the local a `…Path` struct field is destructured into.
+fn required_param_binding(
+    operation: &Operation,
+    names: &Names,
+    param: &crate::ir::Parameter,
+) -> TokenStream {
+    let local = (param.location == ParamLoc::Path)
+        .then(|| names.path_struct_fields.get(&operation.id))
+        .flatten()
+        .and_then(|fields| fields.iter().find(|field| field.param == param.name))
+        .map(|field| &field.local);
+    match local {
+        Some(local) => quote! { #local },
+        None => {
+            let ident = param_ident(param, crate::name::IdentRole::Param);
+            quote! { #ident }
+        }
+    }
+}
+
 /// Build the `proc_macro2::Ident` for an escaped name, PRESERVING raw escaping: a keyword like
 /// `type` escapes to `r#type`, which must become a raw identifier token (`Ident::new_raw`) — NOT a
 /// bare `type` (an invalid keyword token that fails to parse). This is the token equivalent of the
@@ -2324,24 +2344,6 @@ fn setter_idents(
         .collect()
 }
 
-/// The path parameters an operation's `…Path` struct carries, each once, in the order the URL
-/// template first names them.
-fn path_struct_params(operation: &Operation) -> Vec<&crate::ir::Parameter> {
-    let mut seen = std::collections::HashSet::new();
-    operation
-        .path
-        .segments
-        .iter()
-        .filter_map(|segment| match segment {
-            PathSegment::Param(name) if seen.insert(name) => operation
-                .params
-                .iter()
-                .find(|param| param.location == ParamLoc::Path && &param.name == name),
-            PathSegment::Param(_) | PathSegment::Literal(_) => None,
-        })
-        .collect()
-}
-
 /// Emit an operation's `…Path` struct, when it takes its path parameters by name: one public
 /// field per path parameter, in URL template order. It derives no `Default`, so a struct literal
 /// must name every field and a renamed parameter fails to compile.
@@ -2359,8 +2361,13 @@ fn emit_path_struct(
         "The path parameters of `{}`, by name.",
         method.as_str()
     ));
-    let fields = path_struct_params(operation).into_iter().map(|param| {
-        let field = escaped_token(&param.name, crate::name::IdentRole::Field);
+    let fields = names.path_struct_fields[&operation.id].iter().map(|field| {
+        let param = operation
+            .params
+            .iter()
+            .find(|param| param.location == ParamLoc::Path && param.name == field.param)
+            .expect("a path struct field carries a path parameter");
+        let field = &field.field;
         let ty = ty_tokens(param.ty, names, options, true);
         let mut notes = vec![format!("The `{}` path parameter.", param.name)];
         if param.deprecated {

@@ -38,6 +38,8 @@ pub struct Names {
     /// ([`NameOptions::named_path_params`] and two or more path parameters). An operation absent
     /// here takes its path parameters positionally.
     pub path_structs: HashMap<OperationId, Ident>,
+    /// The fields of each `…Path` struct, in URL template order.
+    pub path_struct_fields: HashMap<OperationId, Vec<PathStructField>>,
     /// Generator-owned signature and request-building bindings per operation. Required OpenAPI
     /// parameters reserve their natural Rust spellings first, so these identifiers can never
     /// shadow caller-provided values.
@@ -102,6 +104,19 @@ pub struct OperationBindings {
     pub reconnect_request: Ident,
     /// Mutable cookie-fragment collection.
     pub cookies: Ident,
+}
+
+/// One field of an operation's `…Path` struct.
+#[derive(Debug, Clone)]
+pub struct PathStructField {
+    /// The wire name of the path parameter the field carries.
+    pub param: String,
+    /// The public field name, unique within the struct.
+    pub field: Ident,
+    /// The method-body binding the field is destructured into. It is allocated with the
+    /// operation's other bindings, so it never shadows a positional argument (a required query
+    /// parameter of the same spelling, for example) or a generator-owned binding.
+    pub local: Ident,
 }
 
 /// Options that change how identifiers are allocated.
@@ -492,14 +507,35 @@ pub fn allocate(api: &Api, options: &NameOptions, diags: &mut Diagnostics) -> Na
         // implementation yields on collision without renaming ordinary arguments. These bindings
         // are local to the method body, not public names, so this scope is never strict.
         let mut binding_scope = Scope::default();
-        for parameter in operation
-            .params
-            .iter()
-            .filter(|parameter| parameter.required)
-        {
+        let path_params = operation.path_params_in_template_order();
+        let named_path = options.named_path_params && path_params.len() >= 2;
+        for parameter in operation.params.iter().filter(|parameter| {
+            parameter.required && !(named_path && parameter.location == ParamLoc::Path)
+        }) {
             binding_scope.reserve(&parameter.name, IdentRole::Param);
         }
         let pointer = &operation.provenance.pointer;
+        if named_path {
+            // A `…Path` field is public, so its scope is strict. Its local is allocated after the
+            // positional arguments reserve their spellings and before any generator binding, so a
+            // local keeps its natural spelling unless an argument already holds it.
+            let mut field_scope = Scope::strict(strict);
+            let fields = path_params
+                .iter()
+                .map(|parameter| {
+                    let position = pointer.push("parameters").push(&parameter.name);
+                    PathStructField {
+                        param: parameter.name.clone(),
+                        field: field_scope.alloc(&parameter.name, IdentRole::Field, &position),
+                        local: binding_scope.alloc(&parameter.name, IdentRole::Param, &position),
+                    }
+                })
+                .collect();
+            log.drain("path struct field", &mut field_scope);
+            names
+                .path_struct_fields
+                .insert(operation.id.clone(), fields);
+        }
         let params = operation
             .params
             .iter()
@@ -534,12 +570,7 @@ pub fn allocate(api: &Api, options: &NameOptions, diags: &mut Diagnostics) -> Na
     // client), so turning the option on never changes an existing struct's name.
     if options.named_path_params {
         for operation in &api.operations {
-            let path_params = operation
-                .params
-                .iter()
-                .filter(|parameter| parameter.location == ParamLoc::Path)
-                .count();
-            if path_params < 2 {
+            if !names.path_struct_fields.contains_key(&operation.id) {
                 continue;
             }
             names.path_structs.insert(

@@ -92,6 +92,24 @@ pub struct Operation {
     pub provenance: Provenance,
 }
 
+impl Operation {
+    /// The path parameters, each once, in the order the URL template first names them.
+    pub fn path_params_in_template_order(&self) -> Vec<&Parameter> {
+        let mut seen = std::collections::HashSet::new();
+        self.path
+            .segments
+            .iter()
+            .filter_map(|segment| match segment {
+                PathSegment::Param(name) if seen.insert(name) => self
+                    .params
+                    .iter()
+                    .find(|param| param.location == ParamLoc::Path && &param.name == name),
+                PathSegment::Param(_) | PathSegment::Literal(_) => None,
+            })
+            .collect()
+    }
+}
+
 /// A single operation parameter (matrix: Parameters). Only S-class styles reach the IR;
 /// unsupported styles are rejected in the frontend.
 #[derive(Debug, Clone)]

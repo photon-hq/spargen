@@ -5213,6 +5213,51 @@ fn e025_strict_names_reject_hash_suffixed_public_names() {
 }
 
 #[test]
+fn e025_strict_names_reject_path_struct_fields_of_one_spelling() {
+    // `pairId` and `pair_id` are two path parameters with one Rust spelling. Taken by name, they
+    // are two public fields of the operation's `…Path` struct, so strict names refuse them.
+    let spec = r##"
+openapi: 3.1.0
+info: { title: T, version: 1.0.0 }
+paths:
+  /pairs/{pairId}/{pair_id}:
+    get:
+      operationId: getPair
+      parameters:
+        - { name: pairId, in: path, required: true, schema: { type: string } }
+        - { name: pair_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Found }
+"##;
+    let temp = tempfile::tempdir().unwrap();
+    let spec_path = Utf8PathBuf::from_path_buf(temp.path().join("openapi.yaml")).unwrap();
+    std::fs::write(&spec_path, spec).unwrap();
+    let out = Utf8PathBuf::from_path_buf(temp.path().join("client.rs")).unwrap();
+    let strict = Spec::new(spec_path)
+        .strict_names(true)
+        .named_path_params(true);
+    let checked = spargen::check(&strict);
+    let generated = spargen::generate(&strict.build(out.clone()).cargo(CargoIntegration::Off));
+    for report in [&checked, &generated] {
+        assert_eq!(report.outcome, Outcome::Rejected, "{report:#?}");
+        let collisions: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Code::GeneratedNameCollision)
+            .collect();
+        assert_eq!(collisions.len(), 1, "{report:#?}");
+        let message = &collisions[0].message;
+        assert!(
+            message.contains("`pair_id`")
+                && message.contains("parameters/pairId")
+                && message.contains("parameters/pair_id"),
+            "{message}"
+        );
+    }
+    assert!(!out.exists(), "a rejected strict build writes nothing");
+}
+
+#[test]
 fn strict_names_accept_distinct_document_names() {
     let (checked, generated, code) = strict_reports(
         r##"
