@@ -15,7 +15,9 @@ mod synth;
 use std::collections::{HashMap, HashSet};
 
 use crate::diag::{Code, Diagnostic, Diagnostics, JsonPointer, Provenance};
-use crate::ir::{AdditionalProps, Api, OperationId, ScalarRepr, ScalarValue, TypeId, TypeKind};
+use crate::ir::{
+    AdditionalProps, Api, OperationId, ParamLoc, ScalarRepr, ScalarValue, TypeId, TypeKind,
+};
 
 pub use casing::{to_pascal_case, to_snake_case};
 pub use ident::Ident;
@@ -32,6 +34,10 @@ pub struct Names {
     pub operations: HashMap<OperationId, Ident>,
     /// Optional-parameters `…Params` struct name per operation.
     pub params_structs: HashMap<OperationId, Ident>,
+    /// Path-parameters `…Path` struct name per operation that takes its path parameters by name
+    /// ([`NameOptions::named_path_params`] and two or more path parameters). An operation absent
+    /// here takes its path parameters positionally.
+    pub path_structs: HashMap<OperationId, Ident>,
     /// Generator-owned signature and request-building bindings per operation. Required OpenAPI
     /// parameters reserve their natural Rust spellings first, so these identifiers can never
     /// shadow caller-provided values.
@@ -104,6 +110,9 @@ pub struct NameOptions {
     /// Refuse to disambiguate a public identifier with a hash suffix: every such collision is
     /// reported as `E025` instead, listing the positions that claim the same name.
     pub strict: bool,
+    /// Give every operation with two or more path parameters a `…Path` struct that carries them
+    /// by name.
+    pub named_path_params: bool,
 }
 
 /// Whether a type is spelled out at its use sites instead of receiving an alias name: a structural
@@ -519,6 +528,29 @@ pub fn allocate(api: &Api, options: &NameOptions, diags: &mut Diagnostics) -> Na
                 cookies: binding_scope.alloc("cookies", IdentRole::Param, pointer),
             },
         );
+    }
+
+    // Allocated after every `…Params` struct, in the same scope (both are public types beside the
+    // client), so turning the option on never changes an existing struct's name.
+    if options.named_path_params {
+        for operation in &api.operations {
+            let path_params = operation
+                .params
+                .iter()
+                .filter(|parameter| parameter.location == ParamLoc::Path)
+                .count();
+            if path_params < 2 {
+                continue;
+            }
+            names.path_structs.insert(
+                operation.id.clone(),
+                params_scope.alloc(
+                    &format!("{} path", operation.id.0),
+                    IdentRole::Type,
+                    &operation.provenance.pointer,
+                ),
+            );
+        }
     }
 
     log.drain("client method", &mut operation_scope);

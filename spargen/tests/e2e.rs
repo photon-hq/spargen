@@ -426,6 +426,73 @@ fn annotated_component_references_compile_and_round_trip() {
     }
 }
 
+/// With `named_path_params`, an operation with two or more path parameters takes them by name in a
+/// `…Path` struct, so the order of its `parameters` list cannot swap two same-typed values. A
+/// single path parameter stays positional, and the option is off by default.
+#[test]
+fn named_path_params_take_two_or_more_path_parameters_by_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = temp.path().join("openapi.yaml");
+    std::fs::write(&spec, include_str!("fixtures/named-path-params.yaml")).unwrap();
+    let spec = Utf8PathBuf::from_path_buf(spec).unwrap();
+
+    let positional = temp.path().join("positional.rs");
+    let report = spargen::generate(
+        &Spec::new(spec.clone())
+            .build(Utf8PathBuf::from_path_buf(positional.clone()).unwrap())
+            .cargo(CargoIntegration::Off),
+    );
+    assert_eq!(report.outcome, Outcome::Generated, "{report:#?}");
+    let positional = std::fs::read_to_string(positional).unwrap();
+    assert!(!positional.contains("pub struct GetItemPath"));
+
+    let out = temp.path().join("client");
+    std::fs::create_dir_all(out.join("src")).unwrap();
+    generate_fixture_crate(spec.as_std_path(), &out, "named_path_client");
+    let path = out.join("src/lib.rs");
+    let generate = |output: &std::path::Path| {
+        spargen::generate(
+            &Spec::new(spec.clone())
+                .named_path_params(true)
+                .build(Utf8PathBuf::from_path_buf(output.to_path_buf()).unwrap())
+                .cargo(CargoIntegration::Off),
+        )
+    };
+    let report = generate(&path);
+    assert_eq!(report.outcome, Outcome::Generated, "{report:#?}");
+    let mut code = std::fs::read_to_string(&path).unwrap();
+    let repeat = temp.path().join("repeat.rs");
+    assert_eq!(generate(&repeat).outcome, Outcome::Generated);
+    assert_eq!(code, std::fs::read_to_string(repeat).unwrap());
+    assert!(code.contains("pub struct GetItemPath"));
+    assert!(!code.contains("pub struct GetOrgPath"));
+    code.push_str(include_str!("fixtures/named-path-params-runtime.rs"));
+    std::fs::write(path, code).unwrap();
+    for args in [
+        vec!["test"],
+        vec![
+            "clippy",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ] {
+        let output = Command::new("cargo")
+            .args(args)
+            .current_dir(&out)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn generated_module_compiles_in_basic_oas31_crate() {
     let temp = tempfile::tempdir().unwrap();

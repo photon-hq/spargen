@@ -72,6 +72,8 @@ the version it emits, and the idioms spargen handles.
   client is the extension point for TLS choice, proxies, middleware, and timeouts.
 - One `async` method per operation: required parameters positional, optional parameters in a
   per-operation `…Params` struct deriving `Default`, `Result<ResponseValue<T>, Error<E>>` out.
+  With `named_path_params` on, an operation with two or more path parameters takes them by name
+  in a per-operation `…Path` struct instead, so their order cannot be swapped.
 - `Client::with_credential(scheme, credential)` registers static secrets (via
   [`secrecy`](https://docs.rs/secrecy)) or async token providers; operation `security`
   requirements pick the first satisfiable alternative and attach bearer/basic/apiKey credentials.

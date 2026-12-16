@@ -871,6 +871,7 @@ fn lower_frontend(
         &api,
         &name::NameOptions {
             strict: spec.strict_names,
+            named_path_params: spec.named_path_params,
         },
         diags,
     );
