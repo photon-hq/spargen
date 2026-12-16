@@ -41,6 +41,26 @@ paths:
         - { name: orgId, in: path, required: true, schema: { type: string } }
       responses:
         '204': { description: Found }
+  /orgs/{orgId}/items/{itemId}/links:
+    # The path's itemId and a required query itemId are two parameters with one Rust spelling.
+    get:
+      operationId: listItemLinks
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string } }
+        - { name: itemId, in: path, required: true, schema: { type: string } }
+        - { name: itemId, in: query, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Listed }
+  /orgs/{orgId}/pairs/{pairId}/{pair_id}:
+    # Two path parameters whose Rust spellings are the same.
+    get:
+      operationId: getPair
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string } }
+        - { name: pairId, in: path, required: true, schema: { type: string } }
+        - { name: pair_id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Found }
   /orgs/{orgId}/items/{itemId}/notes/{type}/{path}:
     delete:
       operationId: deleteNote
