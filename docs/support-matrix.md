@@ -88,6 +88,15 @@ shadow a method of a trait the builder implements (`default`, `clone`, `clone_fr
 query parameter's setter is `default_`, so `…Params::default()` still calls `Default::default`.
 The field keeps its name.
 
+Required parameters are positional method arguments in the order of the operation's `parameters`
+list, which OpenAPI gives no meaning. With `named_path_params` on (`Spec::named_path_params(true)`
+or `named_path_params = true` in `spargen.toml`), an operation with two or more path parameters
+takes them in a `…Path` struct instead, one public field per parameter in URL template order and no
+`Default`, so reordering the list changes nothing and renaming a parameter fails to compile. The
+struct comes first, before the remaining required arguments; an operation with one path parameter
+keeps it positional. `GET /orgs/{orgId}/items/{itemId}` becomes
+`get_item(GetItemPath { org_id, item_id })`.
+
 When two positions produce the same Rust identifier in one scope, all but the first get a stable
 suffix hashed from their JSON Pointer. With `strict_names` on (`Spec::strict_names(true)` or
 `strict_names = true` in `spargen.toml`) that is `E025` instead, listing every position that claims

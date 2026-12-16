@@ -1,0 +1,52 @@
+openapi: 3.1.0
+info: { title: Named path parameters, version: 1.0.0 }
+paths:
+  /orgs/{orgId}/items/{itemId}:
+    # The parameters list names the child before the parent, as a document whose keys are
+    # sorted alphabetically does. The struct makes that order irrelevant.
+    parameters:
+      - { name: itemId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getItem
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string } }
+        - { name: verbose, in: query, schema: { type: boolean } }
+      responses:
+        '204': { description: Found }
+    put:
+      operationId: replaceItem
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string } }
+        - { name: revision, in: query, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Item' }
+      responses:
+        '204': { description: Replaced }
+  /orgs/{orgId}:
+    get:
+      operationId: getOrg
+      parameters:
+        - { name: orgId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Found }
+  /orgs/{orgId}/items/{itemId}/notes/{type}/{path}:
+    delete:
+      operationId: deleteNote
+      parameters:
+        - { name: path, in: path, required: true, schema: { type: string } }
+        - { name: type, in: path, required: true, schema: { type: string } }
+        - { name: orgId, in: path, required: true, schema: { type: string } }
+        - { name: itemId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Deleted }
+components:
+  schemas:
+    Item:
+      type: object
+      properties:
+        name: { type: string }
+      required: [name]
+      additionalProperties: false

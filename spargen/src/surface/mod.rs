@@ -64,7 +64,8 @@ struct OpSurface {
 }
 
 /// A single parameter's surface: its canonical type and whether it is required (required params are
-/// positional method arguments; optional ones ride in the `…Params` struct).
+/// positional method arguments, or fields of the operation's `…Path` struct under
+/// `named_path_params`; optional ones ride in the `…Params` struct).
 struct ParamSurface {
     ty: String,
     required: bool,
@@ -145,7 +146,7 @@ pub enum ChangeKind {
     SuccessTypeChanged,
     /// An operation's error type changed. **Major**.
     ErrorTypeChanged,
-    /// A new required parameter was added. **Major** — a new positional argument.
+    /// A new required parameter was added. **Major** — a new required argument or `…Path` field.
     RequiredParamAdded,
     /// A new optional parameter was added. **Minor** — a new `…Params` field defaulting to unset.
     OptionalParamAdded,

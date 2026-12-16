@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     AdditionalProps, Api, ApiKeyLoc, DisjointFeature, Docs, ErrorShape, Field, HttpScheme,
-    JsonCategory, MediaType, Operation, ParamLoc, Prim, ScalarRepr, ScalarValue, SecurityScheme,
-    SuccessShape, Ty, TypeDef, TypeId, TypeKind, UnionMode, UnionStrategy,
+    JsonCategory, MediaType, Operation, ParamLoc, PathSegment, Prim, ScalarRepr, ScalarValue,
+    SecurityScheme, SuccessShape, Ty, TypeDef, TypeId, TypeKind, UnionMode, UnionStrategy,
 };
 use crate::name::{Names, OperationBindings};
 
@@ -222,6 +222,10 @@ pub(crate) fn emit_client(api: &Api, names: &Names, options: &CodegenOptions) ->
         .iter()
         .filter(|operation| operation.params.iter().any(|param| !param.required))
         .map(|operation| emit_params_struct(operation, names, options));
+    let path_structs = api
+        .operations
+        .iter()
+        .filter_map(|operation| emit_path_struct(operation, names, options));
     let errors = api
         .operations
         .iter()
@@ -252,6 +256,7 @@ pub(crate) fn emit_client(api: &Api, names: &Names, options: &CodegenOptions) ->
     });
     quote! {
         #(#params)*
+        #(#path_structs)*
         #(#errors)*
         #(#response_enums)*
         #(#response_headers)*
@@ -343,7 +348,7 @@ pub(crate) fn emit_operation(
     let docs = doc_tokens(&operation.docs);
     // Required parameters are positional method arguments with no attribute slot of their own, so a
     // required parameter's `default` is surfaced in the method rustdoc instead.
-    let param_default_docs = param_default_docs_tokens(operation);
+    let param_default_docs = param_default_docs_tokens(operation, names);
     let deprecated = operation.deprecated.then(|| quote! { #[deprecated] });
 
     // The typed argument list (required params, the optional-params struct, the body) is shared
@@ -398,6 +403,18 @@ pub(crate) fn emit_operation(
         })
         .collect();
     let path_init = operation.path.raw.clone();
+    let path_destructure = names.path_structs.get(&operation.id).map(|path_struct| {
+        let fields = path_struct_params(operation).into_iter().map(|param| {
+            let field = escaped_token(&param.name, crate::name::IdentRole::Field);
+            let local = param_ident(param, crate::name::IdentRole::Param);
+            if field == local {
+                quote! { #field }
+            } else {
+                quote! { #field: #local }
+            }
+        });
+        quote! { let #path_struct { #(#fields),* } = #path_binding; }
+    });
     let path_replacements = operation
         .params
         .iter()
@@ -1051,6 +1068,7 @@ pub(crate) fn emit_operation(
             &self,
             #(#args),*
         ) -> Result<#return_ok_ty, support::Error<#error_ty>> {
+            #path_destructure
             #(#const_checks)*
             let mut #path_binding = #path_init.to_owned();
             #(#path_replacements)*
@@ -1105,7 +1123,18 @@ fn operation_args(
         .expect("params name allocated");
     let mut args = Vec::new();
     let mut forwards = Vec::new();
-    for param in operation.params.iter().filter(|param| param.required) {
+    let path_struct = names.path_structs.get(&operation.id);
+    if let Some(path_struct) = path_struct {
+        // The struct takes the place of the positional path arguments, ahead of any other
+        // required argument, and is bound to the name the URL path is later built in: the
+        // method destructures it before that binding is declared, which then shadows it.
+        let binding = &bindings.path;
+        args.push(quote! { #binding: #path_struct });
+        forwards.push(quote! { #binding });
+    }
+    for param in operation.params.iter().filter(|param| {
+        param.required && !(path_struct.is_some() && param.location == ParamLoc::Path)
+    }) {
         let ident = param_ident(param, crate::name::IdentRole::Param);
         let ty = ty_tokens(param.ty, names, options, true);
         args.push(quote! { #ident: #ty });
@@ -1159,11 +1188,12 @@ fn operation_return_ty(
 /// The rustdoc `#[doc = …]` notes carrying required parameters' spec `default`s. Required params are
 /// positional arguments with no attribute slot of their own, so their defaults are documented on the
 /// method. Shared verbatim between the async method and its blocking shim.
-fn param_default_docs_tokens(operation: &Operation) -> Vec<TokenStream> {
+fn param_default_docs_tokens(operation: &Operation, names: &Names) -> Vec<TokenStream> {
+    let path_struct = names.path_structs.contains_key(&operation.id);
     operation
         .params
         .iter()
-        .filter(|param| param.required)
+        .filter(|param| param.required && !(path_struct && param.location == ParamLoc::Path))
         .filter_map(|param| {
             param.default_display.as_ref().map(|default| {
                 let note =
@@ -1289,7 +1319,7 @@ fn emit_blocking_operation(
         .get(&operation.id)
         .expect("operation name allocated");
     let docs = doc_tokens(&operation.docs);
-    let param_default_docs = param_default_docs_tokens(operation);
+    let param_default_docs = param_default_docs_tokens(operation, names);
     let deprecated = operation.deprecated.then(|| quote! { #[deprecated] });
     let (args, forwards) = operation_args(operation, names, options);
     let (return_ok_ty, error_ty) = operation_return_ty(operation, names, options);
@@ -2292,6 +2322,68 @@ fn setter_idents(
             proc_macro2::Ident::new(&renamed, proc_macro2::Span::call_site())
         })
         .collect()
+}
+
+/// The path parameters an operation's `…Path` struct carries, in the order the URL template names
+/// them.
+fn path_struct_params(operation: &Operation) -> Vec<&crate::ir::Parameter> {
+    operation
+        .path
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            PathSegment::Param(name) => operation
+                .params
+                .iter()
+                .find(|param| param.location == ParamLoc::Path && &param.name == name),
+            PathSegment::Literal(_) => None,
+        })
+        .collect()
+}
+
+/// Emit an operation's `…Path` struct, when it takes its path parameters by name: one public
+/// field per path parameter, in URL template order. It derives no `Default`, so a struct literal
+/// must name every field and a renamed parameter fails to compile.
+fn emit_path_struct(
+    operation: &Operation,
+    names: &Names,
+    options: &CodegenOptions,
+) -> Option<TokenStream> {
+    let ident = names.path_structs.get(&operation.id)?;
+    let method = names
+        .operations
+        .get(&operation.id)
+        .expect("operation name allocated");
+    let doc = normalize_rustdoc(&format!(
+        "The path parameters of `{}`, by name.",
+        method.as_str()
+    ));
+    let fields = path_struct_params(operation).into_iter().map(|param| {
+        let field = escaped_token(&param.name, crate::name::IdentRole::Field);
+        let ty = ty_tokens(param.ty, names, options, true);
+        let mut notes = vec![format!("The `{}` path parameter.", param.name)];
+        if param.deprecated {
+            notes.push("Deprecated per the spec.".to_owned());
+        }
+        if let Some(default) = &param.default_display {
+            notes.push(format!("Default: `{default}`."));
+        }
+        let notes = notes
+            .iter()
+            .map(|note| normalize_rustdoc(note))
+            .map(|note| quote! { #[doc = #note] });
+        quote! {
+            #(#notes)*
+            pub #field: #ty,
+        }
+    });
+    Some(quote! {
+        #[doc = #doc]
+        #[derive(Debug, Clone)]
+        pub struct #ident {
+            #(#fields)*
+        }
+    })
 }
 
 /// Emit an operation's optional-parameters `…Params` struct (deriving `Default`, public fields)

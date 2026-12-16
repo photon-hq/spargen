@@ -20,6 +20,7 @@
 //! time = true             # map `format: date-time`/`date` to the `time` crate (default true)
 //! carve = false           # auto-carve unsupported constructs (same as `--carve`)
 //! strict_names = false    # reject hash-suffixed public names with E025 (default false)
+//! named_path_params = false  # take two or more path parameters by name, in a `…Path` struct
 //! batch_cap = 100         # max diagnostics collected before batching stops
 //! error_body_cap = 65536  # max bytes of a response body retained on error variants
 //!
@@ -69,6 +70,7 @@ pub struct Spec {
     pub(crate) batch_cap: usize,
     pub(crate) carve: bool,
     pub(crate) strict_names: bool,
+    pub(crate) named_path_params: bool,
 }
 
 impl Spec {
@@ -84,6 +86,7 @@ impl Spec {
             batch_cap: DEFAULT_BATCH_CAP,
             carve: false,
             strict_names: false,
+            named_path_params: false,
         }
     }
 
@@ -147,6 +150,18 @@ impl Spec {
         self
     }
 
+    /// Named path parameters: an operation with two or more path parameters takes them in one
+    /// `…Path` struct, by field name, instead of as positional arguments (default `false`).
+    ///
+    /// Positional arguments follow the order of the operation's `parameters` list, which OpenAPI
+    /// gives no meaning, so a document that reorders that list swaps same-typed arguments without
+    /// a compile error. With this on, a renamed path parameter is a missing field instead. An
+    /// operation with a single path parameter keeps it positional, as it cannot be swapped.
+    pub fn named_path_params(mut self, enabled: bool) -> Self {
+        self.named_path_params = enabled;
+        self
+    }
+
     /// Where to write the generated module. The result is the input to [`generate`](crate::generate).
     pub fn build(self, output: impl Into<Utf8PathBuf>) -> Build {
         Build::new(self, output)
@@ -202,6 +217,9 @@ impl Spec {
         }
         if let Some(value) = file.strict_names {
             self.strict_names = value;
+        }
+        if let Some(value) = file.named_path_params {
+            self.named_path_params = value;
         }
         if let Some(value) = file.batch_cap {
             self.batch_cap = value;
@@ -319,6 +337,7 @@ struct FileConfig {
     time: Option<bool>,
     carve: Option<bool>,
     strict_names: Option<bool>,
+    named_path_params: Option<bool>,
     batch_cap: Option<usize>,
     error_body_cap: Option<usize>,
     /// Retained solely to give the removed 0.2 `[features]` table a targeted error.
@@ -401,6 +420,7 @@ mod tests {
         assert!(spec.time);
         assert!(!spec.carve);
         assert!(!spec.strict_names);
+        assert!(!spec.named_path_params);
         assert_eq!(spec.batch_cap, 100);
         assert_eq!(spec.error_body_cap, 64 * 1024);
         assert!(spec.omit.is_empty());
@@ -415,12 +435,14 @@ mod tests {
             time = false
             carve = true
             strict_names = true
+            named_path_params = true
             batch_cap = 7
             error_body_cap = 11
             "#,
         )
         .unwrap();
         assert!(spec.strict_names);
+        assert!(spec.named_path_params);
         assert!(!spec.uuid);
         assert!(!spec.time);
         assert!(spec.carve);
