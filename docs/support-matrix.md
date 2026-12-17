@@ -60,6 +60,9 @@ component. Structs, string enums and unions without a name of their own take a p
 
 `X | null` (`oneOf`/`anyOf` of one schema and `null`) is `Option<X>`: a `$ref` member is used as
 is, never copied under the property's name, and the property's description moves onto the field.
+An `allOf` whose only member is a `$ref`, with only annotations beside it (`description`,
+extensions), is that `$ref` in the same way; a component whose body is such an `allOf` keeps its
+own type.
 When an intersection (`allOf`) leaves one side's shape unchanged, that side's type is reused.
 `allOf` over a union plus named constraint components keeps the union's member types as variants
 (dropping members no value can satisfy) and checks each constraint component against the JSON value

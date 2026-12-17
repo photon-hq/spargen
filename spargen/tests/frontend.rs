@@ -3366,6 +3366,55 @@ components:
     assert!(!has_code(&report, Code::AllOfIrreconcilable), "{report:#?}");
 }
 
+/// An `allOf` that only wraps a `$ref`, beside annotations, is the referenced type: a property
+/// uses the referenced object or enum as is, with no copy under the property's name. A component
+/// whose body is such an `allOf` keeps its own type.
+#[test]
+fn all_of_wrapping_one_ref_is_the_referenced_type() {
+    let spec = r##"
+openapi: 3.1.0
+info: { title: T, version: 1.0.0 }
+paths: {}
+components:
+  schemas:
+    AppExt:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+    Effect:
+      type: string
+      enum: [balloons, confetti]
+    Options:
+      type: object
+      properties:
+        app:
+          allOf:
+            - $ref: "#/components/schemas/AppExt"
+          description: The app card to send.
+          x-photon-platforms: [imessage]
+        sendEffect:
+          allOf:
+            - $ref: "#/components/schemas/Effect"
+          description: The effect to send with.
+          x-photon-platforms: [imessage]
+    WrappedApp:
+      allOf:
+        - $ref: "#/components/schemas/AppExt"
+      description: A component of its own.
+"##;
+    let checked = check(spec);
+    assert_eq!(checked.outcome, Outcome::Clean, "{checked:#?}");
+    let (report, code) = generate_with_code(spec);
+    assert_eq!(report.outcome, Outcome::Generated, "{report:#?}");
+    assert!(report.diagnostics.is_empty(), "{report:#?}");
+    assert!(code.contains("pub app: Option<AppExt>"), "{code}");
+    assert!(code.contains("pub send_effect: Option<Effect>"), "{code}");
+    assert!(!code.contains("Optionsapp"), "{code}");
+    assert!(!code.contains("OptionssendEffect"), "{code}");
+    assert!(code.contains("pub struct WrappedApp"), "{code}");
+}
+
 /// `allOf: [{$ref: Base}, {properties: {extra}}]` flattens the referenced component's fields plus
 /// the inline member's fields into one struct.
 #[test]
