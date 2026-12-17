@@ -784,6 +784,22 @@ impl<'a, 'doc> LowerCtx<'a, 'doc> {
             return Some(ty);
         }
 
+        // An `allOf` that only wraps an annotated `$ref` is that `$ref`, not an intersection.
+        // A component root still lowers through `lower_all_of` and keeps its own type.
+        if let [SchemaOr::Schema(member)] = schema.all_of.as_slice() {
+            let mut sibling = schema.clone();
+            sibling.all_of.clear();
+            let at_root = self.root_depths.last() == Some(&self.depth);
+            if !at_root
+                && schema_is_reference_alias(member)
+                && !schema_has_shape_constraint(&sibling)
+                && sibling.one_of.is_empty()
+                && sibling.any_of.is_empty()
+            {
+                return self.lower_schema(member, hint);
+            }
+        }
+
         if !schema.all_of.is_empty() {
             return self.lower_all_of(schema, hint);
         }
