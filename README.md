@@ -70,8 +70,11 @@ the version it emits, and the idioms spargen handles.
 
 - `Client::new(base_url)` / `Client::with_client(reqwest::Client, base_url)` — the injected
   client is the extension point for TLS choice, proxies, middleware, and timeouts.
-- One `async` method per operation: required parameters positional, optional parameters in a
-  per-operation `…Params` struct deriving `Default`, `Result<ResponseValue<T>, Error<E>>` out.
+- One `async` method per operation: required parameters positional, then
+  `params: Option<…Params>`, then the body, `Result<ResponseValue<T>, Error<E>>` out. Every
+  operation takes the `…Params` argument, even with no optional parameter yet, and the struct is
+  `#[non_exhaustive]` and built with `…Params::default()` and its setters, so an optional
+  parameter the API adds later never changes a method's arguments or breaks a caller.
   With `named_path_params` on, an operation with two or more path parameters takes them by name
   in a per-operation `…Path` struct instead, so their order cannot be swapped.
 - `Client::with_credential(scheme, credential)` registers static secrets (via

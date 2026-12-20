@@ -493,6 +493,128 @@ fn named_path_params_take_two_or_more_path_parameters_by_name() {
     }
 }
 
+/// Adding an optional parameter is a compatible contract change, so it must not change the method
+/// a caller already uses. Every method takes `Option<…Params>` even with no optional parameter, and
+/// `…Params` and the response-header structs are `#[non_exhaustive]`, so the calls below, written
+/// against the first contract in another crate, compile unchanged against the second, which adds
+/// an optional parameter to every operation and a documented response header.
+#[test]
+fn an_added_optional_parameter_keeps_every_signature_and_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let generate = |version: &str, fixture: &str| {
+        let spec = temp.path().join(format!("{version}.yaml"));
+        std::fs::write(&spec, fixture).unwrap();
+        let out = temp.path().join(version);
+        generate_fixture_crate(&spec, &out, &format!("widgets_{version}"));
+        let report = spargen::generate(
+            &Spec::new(Utf8PathBuf::from_path_buf(spec).unwrap())
+                .named_path_params(true)
+                .build(Utf8PathBuf::from_path_buf(out.join("src/lib.rs")).unwrap())
+                .cargo(CargoIntegration::Off),
+        );
+        assert_eq!(report.outcome, Outcome::Generated, "{report:#?}");
+        std::fs::read_to_string(out.join("src/lib.rs")).unwrap()
+    };
+    let v1 = generate("v1", include_str!("fixtures/optional-param-added-v1.yaml"));
+    let v2 = generate("v2", include_str!("fixtures/optional-param-added-v2.yaml"));
+
+    let signature = |code: &str, item: &str| {
+        let start = code
+            .find(item)
+            .unwrap_or_else(|| panic!("`{item}` is generated"));
+        let end = start + code[start..].find('{').unwrap();
+        code[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for method in ["list_widgets", "create_widget", "get_widget", "get_part"] {
+        for item in [
+            format!("pub async fn {method}("),
+            format!("pub fn {method}("),
+        ] {
+            let before = signature(&v1, &item);
+            assert_eq!(before, signature(&v2, &item));
+            assert!(before.contains("params: Option<"), "{before}");
+        }
+    }
+    for code in [&v1, &v2] {
+        assert!(code.contains("#[non_exhaustive]\npub struct GetWidgetParams {"));
+        assert!(code.contains("#[non_exhaustive]\npub struct CreateWidgetStatus201Headers {"));
+        assert!(!code.contains("#[non_exhaustive]\npub struct GetPartPath {"));
+    }
+
+    let caller = |name: &str, client: &str, source: &str| {
+        let dir = temp.path().join(name);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\nwidgets = {{ package = \"widgets_{client}\", path = \"../{client}\" }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), source).unwrap();
+    };
+    let calls = include_str!("fixtures/optional-param-added-caller.rs");
+    caller("caller_v1", "v1", calls);
+    caller("caller_v2", "v2", calls);
+    caller(
+        "literal_v2",
+        "v2",
+        "pub fn literals() {\n\
+         \x20   let _ = widgets::ListWidgetsParams { limit: Some(1), ..Default::default() };\n\
+         \x20   let _ = widgets::GetWidgetParams {};\n\
+         \x20   let _ = widgets::CreateWidgetStatus201Headers { location: String::new(), request_id: None };\n\
+         }\n",
+    );
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"v1\", \"v2\", \"caller_v1\", \"caller_v2\", \"literal_v2\"]\n",
+    )
+    .unwrap();
+
+    let output = Command::new("cargo")
+        .args([
+            "clippy",
+            "-p",
+            "caller_v1",
+            "-p",
+            "caller_v2",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Outside the generated crate, a struct literal cannot build any of them, so no caller code
+    // can depend on the exact set of fields.
+    let output = Command::new("cargo")
+        .args(["check", "-p", "literal_v2"])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("error[E0639]").count(), 3, "{stderr}");
+    for name in [
+        "ListWidgetsParams",
+        "GetWidgetParams",
+        "CreateWidgetStatus201Headers",
+    ] {
+        assert!(stderr.contains(name), "{stderr}");
+    }
+}
+
 #[test]
 fn generated_module_compiles_in_basic_oas31_crate() {
     let temp = tempfile::tempdir().unwrap();
@@ -595,7 +717,7 @@ fn blocking_method_round_trips_against_a_mock() {
 
     let base = format!("http://{addr}");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    let response = client.get_multi().expect("blocking get_multi round-trips");
+    let response = client.get_multi(None).expect("blocking get_multi round-trips");
     assert_eq!(response.status(), 200);
     match response.into_inner() {
         basic_client::GetMultiResponse::Status200(ok) => assert_eq!(ok.ok, "yes"),
@@ -769,7 +891,7 @@ fn form_urlencoded_body_bytes_follow_the_encoding_object() {
 
     let client = basic_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
     client
-        .submit_form(&basic_client::types::RequestBody75618f63 {
+        .submit_form(None, &basic_client::types::RequestBody75618f63 {
             name: "Ada Lovelace".to_owned(),
             tags: vec!["a".to_owned(), "b".to_owned()],
             blob: basic_client::types::DeepFilter {
@@ -826,7 +948,7 @@ fn multipart_parts_carry_their_resolved_content_types() {
 
     let client = basic_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
     client
-        .upload_file(&basic_client::types::RequestBody {
+        .upload_file(None, &basic_client::types::RequestBody {
             file: bytes::Bytes::from_static(b"\x00\x01binary"),
             caption: "a caption".to_owned(),
             count: None,
@@ -864,7 +986,7 @@ fn required_path_query_parameter_is_not_shadowed_by_codegen_local() {
 
     let client = basic_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
     client
-        .read_file("/tmp/example.txt".to_owned())
+        .read_file("/tmp/example.txt".to_owned(), None)
         .expect("read_file sends the caller-provided path query value");
 
     server.join().unwrap();
@@ -894,7 +1016,7 @@ fn serve_once(content_type: &str, status: &str, body: &'static [u8]) -> (String,
 fn textual_vendor_and_binary_responses_use_raw_wire_codecs() {
     let (base, server) = serve_once("text/html", "200 OK", b"<p>Hello</p>");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    assert_eq!(client.render_html().unwrap().into_inner(), "<p>Hello</p>");
+    assert_eq!(client.render_html(None).unwrap().into_inner(), "<p>Hello</p>");
     server.join().unwrap();
 
     let (base, server) = serve_once(
@@ -903,12 +1025,12 @@ fn textual_vendor_and_binary_responses_use_raw_wire_codecs() {
         b" /\\_/\\\n( o.o )",
     );
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    assert_eq!(client.get_octocat().unwrap().into_inner(), " /\\_/\\\n( o.o )");
+    assert_eq!(client.get_octocat(None).unwrap().into_inner(), " /\\_/\\\n( o.o )");
     server.join().unwrap();
 
     let (base, server) = serve_once("application/octet-stream", "200 OK", b"\0raw\xff");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    assert_eq!(client.download_raw().unwrap().into_inner().as_ref(), b"\0raw\xff");
+    assert_eq!(client.download_raw(None).unwrap().into_inner().as_ref(), b"\0raw\xff");
     server.join().unwrap();
 }
 
@@ -923,17 +1045,17 @@ fn wildcard_files_preserve_bytes_for_binary_text_and_json_content_types() {
     ] {
         let (base, server) = serve_once(media, "200 OK", body);
         let client = basic_client::BlockingClient::new(&base).unwrap();
-        assert_eq!(client.download_wildcard().unwrap().into_inner().as_ref(), body);
+        assert_eq!(client.download_wildcard(None).unwrap().into_inner().as_ref(), body);
         server.join().unwrap();
     }
     let (base, server) = serve_once("image/png", "200 OK", b"\0raw\xff");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    assert_eq!(client.download_without_schema().unwrap().into_inner().as_ref(), b"\0raw\xff");
+    assert_eq!(client.download_without_schema(None).unwrap().into_inner().as_ref(), b"\0raw\xff");
     server.join().unwrap();
 
     let (base, server) = serve_once("application/json", "404 Not Found", b"\"missing\"");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.download_wildcard().unwrap_err() {
+    match client.download_wildcard(None).unwrap_err() {
         basic_client::Error::Api(response) => assert_eq!(response.into_inner(), "missing"),
         other => panic!("expected documented JSON error, got {other:?}"),
     }
@@ -945,7 +1067,7 @@ fn wildcard_files_preserve_bytes_for_binary_text_and_json_content_types() {
 fn textual_documented_errors_decode_without_json_quotes() {
     let (base, server) = serve_once("text/plain", "400 Bad Request", b"plain failure");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_text_error().unwrap_err() {
+    match client.get_text_error(None).unwrap_err() {
         basic_client::Error::Api(response) => assert_eq!(response.into_inner(), "plain failure"),
         other => panic!("expected typed textual API error, got {other:?}"),
     }
@@ -956,7 +1078,7 @@ fn textual_documented_errors_decode_without_json_quotes() {
 fn a_documented_not_modified_is_a_result_not_an_error() {
     let (base, server) = serve_once("application/json", "304 Not Modified", b"");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    let response = client.get_cached().expect("a documented 304 is not an error");
+    let response = client.get_cached(None).expect("a documented 304 is not an error");
     assert_eq!(response.status(), 304);
     assert!(matches!(
         response.into_inner(),
@@ -966,7 +1088,7 @@ fn a_documented_not_modified_is_a_result_not_an_error() {
 
     let (base, server) = serve_once("application/json", "200 OK", b"{\"v\":\"x\"}");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_cached().unwrap().into_inner() {
+    match client.get_cached(None).unwrap().into_inner() {
         basic_client::GetCachedResponse::Status200(body) => assert_eq!(body.v, "x"),
         other => panic!("expected the 200 variant, got {other:?}"),
     }
@@ -975,7 +1097,7 @@ fn a_documented_not_modified_is_a_result_not_an_error() {
     // A status the operation does not declare is still an error.
     let (base, server) = serve_once("application/json", "412 Precondition Failed", b"\"no\"");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_cached().unwrap_err() {
+    match client.get_cached(None).unwrap_err() {
         basic_client::Error::UnexpectedStatus { status, .. } => assert_eq!(status, 412),
         other => panic!("expected an unexpected-status error, got {other:?}"),
     }
@@ -986,7 +1108,7 @@ fn a_documented_not_modified_is_a_result_not_an_error() {
 fn multi_status_dispatch_uses_each_status_media_codec() {
     let (base, server) = serve_once("text/plain", "200 OK", b"plain success");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_raw_multi().unwrap().into_inner() {
+    match client.get_raw_multi(None).unwrap().into_inner() {
         basic_client::GetRawMultiResponse::Status200(body) => {
             assert_eq!(body.as_str(), "plain success")
         }
@@ -996,7 +1118,7 @@ fn multi_status_dispatch_uses_each_status_media_codec() {
 
     let (base, server) = serve_once("application/octet-stream", "201 Created", b"raw success");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_raw_multi().unwrap().into_inner() {
+    match client.get_raw_multi(None).unwrap().into_inner() {
         basic_client::GetRawMultiResponse::Status201(body) => {
             assert_eq!(&body[..], b"raw success")
         }
@@ -1006,7 +1128,7 @@ fn multi_status_dispatch_uses_each_status_media_codec() {
 
     let (base, server) = serve_once("application/octet-stream", "409 Conflict", b"raw failure");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_raw_multi().unwrap_err() {
+    match client.get_raw_multi(None).unwrap_err() {
         basic_client::Error::Api(response) => match response.into_inner() {
             basic_client::GetRawMultiError::Status409(body) => {
                 assert_eq!(&body[..], b"raw failure")
@@ -1030,7 +1152,7 @@ fn xml_error_enum_types_every_documented_status() {
         b"<XmlReceipt><ReceiptCode>BAD</ReceiptCode></XmlReceipt>",
     );
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.submit_order(&order).unwrap_err() {
+    match client.submit_order(None, &order).unwrap_err() {
         basic_client::Error::Api(response) => match response.into_inner() {
             basic_client::SubmitOrderError::Status422(receipt) => assert_eq!(receipt.code, "BAD"),
             other => panic!("expected XML 422 variant, got {other:?}"),
@@ -1041,7 +1163,7 @@ fn xml_error_enum_types_every_documented_status() {
 
     let (base, server) = serve_once("text/plain", "404 Not Found", b"");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.submit_order(&order).unwrap_err() {
+    match client.submit_order(None, &order).unwrap_err() {
         basic_client::Error::Api(response) => {
             assert!(matches!(
                 response.into_inner(),
@@ -1476,13 +1598,12 @@ fn optional_params_construct_via_fluent_setters() {
     assert_eq!(params.page, Some(2));
     assert_eq!(params.filter, Some(7));
 
-    // Back-compat: the struct still derives `Default` and keeps public fields, so the pre-existing
-    // struct-literal form is unchanged.
-    let literal = basic_client::GetUserParams {
-        page: Some(2),
-        ..Default::default()
-    };
-    assert_eq!(literal.filter, None);
+    // The struct is `#[non_exhaustive]`, so outside the generated crate it starts from `Default`
+    // instead of a struct literal. Its fields stay public to read and to assign.
+    let mut assigned = basic_client::GetUserParams::default();
+    assigned.page = Some(2);
+    assert_eq!(assigned.page, Some(2));
+    assert_eq!(assigned.filter, None);
 }
 
 #[test]
@@ -3854,7 +3975,7 @@ fn the_unoverridden_operation_still_uses_the_client_base_url() {
     let client = servers_client::BlockingClient::new(&base).unwrap();
 
     // Goes to the client's base URL.
-    client.list_pets().expect("list_pets round-trips");
+    client.list_pets(None).expect("list_pets round-trips");
     let seen = base_server.join().unwrap();
     assert!(
         seen.starts_with("GET /pets "),
@@ -3863,7 +3984,7 @@ fn the_unoverridden_operation_still_uses_the_client_base_url() {
 
     // Goes to the override host, which lives in the *parent* test process; reaching it at all is
     // the proof, since this process never bound that port.
-    client.upload_item().expect("upload_item round-trips");
+    client.upload_item(None).expect("upload_item round-trips");
 }
 "##,
     )
@@ -3975,7 +4096,7 @@ fn rfc6570_multipart_parts_are_not_percent_encoded() {
         names: vec!["ada".into(), "grace".into()],
         additional: Default::default(),
     };
-    client.upload(&body).expect("upload round-trips");
+    client.upload(None, &body).expect("upload round-trips");
 
     let request = server.join().unwrap();
 
@@ -4133,6 +4254,7 @@ fn boundary_header_and_body_are_preserved() {
             expected_body.len().to_string(),
             "multipart/related; boundary=photon-boundary".to_owned(),
             "attachment-attempt-1".to_owned(),
+            None,
             &expected_body,
         )
         .unwrap();
@@ -4311,14 +4433,14 @@ fn all_bodyless_alternates_are_unit_variants() {
     ]);
     let client = BlockingClient::new(&base).unwrap();
 
-    let scheduled = client.delete_secret("s1".to_owned()).expect("202 is a documented success");
+    let scheduled = client.delete_secret("s1".to_owned(), None).expect("202 is a documented success");
     assert_eq!(scheduled.status().as_u16(), 202);
     // Documented headers stay reachable beside the variant.
     let headers = DeleteSecretStatus202Headers::from_response(&scheduled).unwrap();
     assert_eq!(headers.retry_after, Some(30));
     assert!(matches!(scheduled.into_inner(), DeleteSecretResponse::Status202));
 
-    let revoked = client.delete_secret("s1".to_owned()).expect("204 is a documented success");
+    let revoked = client.delete_secret("s1".to_owned(), None).expect("204 is a documented success");
     assert!(matches!(revoked.into_inner(), DeleteSecretResponse::Status204));
     server.join().unwrap();
 }
@@ -4331,11 +4453,11 @@ fn a_bodyless_sibling_of_a_bodied_success_is_not_decoded() {
     ]);
     let client = BlockingClient::new(&base).unwrap();
 
-    match client.get_item("a".to_owned()).expect("200 round-trips").into_inner() {
+    match client.get_item("a".to_owned(), None).expect("200 round-trips").into_inner() {
         GetItemResponse::Status200(item) => assert_eq!(item.id, "a"),
         other => panic!("expected Status200, got {other:?}"),
     }
-    let empty = client.get_item("a".to_owned()).expect("an empty 204 is a documented success");
+    let empty = client.get_item("a".to_owned(), None).expect("an empty 204 is a documented success");
     assert!(matches!(empty.into_inner(), GetItemResponse::Status204));
     server.join().unwrap();
 }
@@ -4462,14 +4584,14 @@ fn every_documented_error_status_is_an_api_error() {
     ]);
     let client = BlockingClient::new(&base).unwrap();
 
-    match client.device_authorize().unwrap_err() {
+    match client.device_authorize(None).unwrap_err() {
         Error::Api(value) => {
             assert_eq!(value.status().as_u16(), 400);
             assert!(matches!(value.into_inner(), DeviceAuthorizeError::Status400));
         }
         other => panic!("expected Api, got {other:?}"),
     }
-    match client.device_authorize().unwrap_err() {
+    match client.device_authorize(None).unwrap_err() {
         Error::Api(value) => match value.into_inner() {
             DeviceAuthorizeError::Status503(body) => assert_eq!(body.title, "down"),
             other => panic!("expected Status503, got {other:?}"),
@@ -4477,13 +4599,13 @@ fn every_documented_error_status_is_an_api_error() {
         other => panic!("expected Api, got {other:?}"),
     }
     // An operation whose only documented error has no body still types it.
-    match client.logout().unwrap_err() {
+    match client.logout(None).unwrap_err() {
         Error::Api(value) => assert!(matches!(value.into_inner(), LogoutError::Status400)),
         other => panic!("expected Api, got {other:?}"),
     }
     // An undocumented status stays UnexpectedStatus.
     assert!(matches!(
-        client.logout().unwrap_err(),
+        client.logout(None).unwrap_err(),
         Error::UnexpectedStatus { .. }
     ));
     server.join().unwrap();

@@ -148,7 +148,9 @@ pub enum ChangeKind {
     ErrorTypeChanged,
     /// A new required parameter was added. **Major** — a new required argument or `…Path` field.
     RequiredParamAdded,
-    /// A new optional parameter was added. **Minor** — a new `…Params` field defaulting to unset.
+    /// A new optional parameter was added. **Minor** — a new field and setter on the operation's
+    /// `#[non_exhaustive]` `…Params` struct, which every method already takes, so neither the
+    /// method's signature nor an existing call changes.
     OptionalParamAdded,
     /// A parameter was removed. **Major**.
     ParamRemoved,

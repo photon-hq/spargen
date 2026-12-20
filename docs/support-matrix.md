@@ -91,6 +91,14 @@ shadow a method of a trait the builder implements (`default`, `clone`, `clone_fr
 query parameter's setter is `default_`, so `…Params::default()` still calls `Default::default`.
 The field keeps its name.
 
+Every method takes `params: Option<…Params>` after its required arguments and before the request
+body, including an operation with no optional parameter yet (its `…Params` struct has no fields).
+The struct derives `Default` and is `#[non_exhaustive]`, so callers build it with
+`…Params::default()` and its setters rather than a struct literal. An optional parameter the API
+adds later is then a new field and setter, and the method's signature and every existing call stay
+the same. The documented response-header structs are `#[non_exhaustive]` for the same reason: they
+are read through `from_headers` or `from_response`, and a newly documented header is a new field.
+
 Required parameters are positional method arguments in the order of the operation's `parameters`
 list, which OpenAPI gives no meaning. With `named_path_params` on (`Spec::named_path_params(true)`
 or `named_path_params = true` in `spargen.toml`), an operation with two or more path parameters
@@ -98,7 +106,9 @@ takes them in a `…Path` struct instead, one public field per parameter in URL 
 `Default`, so reordering the list changes nothing and renaming a parameter fails to compile. The
 struct comes first, before the remaining required arguments; an operation with one path parameter
 keeps it positional. `GET /orgs/{orgId}/items/{itemId}` becomes
-`get_item(GetItemPath { org_id, item_id })`.
+`get_item(GetItemPath { org_id, item_id }, None)`. A `…Path` struct is not `#[non_exhaustive]`:
+it gains a field only when the URL gains a placeholder, which no caller could absorb, and the struct
+literal is what makes every call name every path value.
 
 When two positions produce the same Rust identifier in one scope, all but the first get a stable
 suffix hashed from their JSON Pointer. With `strict_names` on (`Spec::strict_names(true)` or

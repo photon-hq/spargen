@@ -44,7 +44,7 @@
 //!     if let Some(c) = &cursor {
 //!         params = params.cursor(c.clone());
 //!     }
-//!     let page = client.list_things(params).await?.into_inner();
+//!     let page = client.list_things(Some(params)).await?.into_inner();
 //!     handle(&page.items);
 //!     match page.next_cursor {
 //!         Some(next) => cursor = Some(next), // more pages

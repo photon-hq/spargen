@@ -6,14 +6,16 @@ operations (3):
   create_pets
   list_pets
   show_pet_by_id
-types (14):
+types (16):
   BlockingClient
   Client
   CreatePetsError
+  CreatePetsParams
   ListPetsError
   ListPetsParams
   ListPetsStatus200Headers
   ShowPetByIdError
+  ShowPetByIdParams
   types::Error
   types::Pet
   types::ResponseBody

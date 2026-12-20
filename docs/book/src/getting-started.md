@@ -131,14 +131,15 @@ let client = Client::new("https://api.example.com")?
     .with_credential("bearerAuth", Credential::Bearer(SecretString::from("token")));
 
 // One async method per operation. Required parameters are positional; optional parameters
-// live in a per-operation `…Params` struct that derives `Default`.
+// live in a per-operation `…Params` struct, built from `Default` with one setter per parameter.
 let pets = client
-    .list_pets(api::ListPetsParams { limit: Some(20), ..Default::default() })
+    .list_pets(Some(api::ListPetsParams::default().limit(20)))
     .await?;
 let pets: Vec<types::Pet> = pets.into_inner(); // ResponseValue<T> → T
 
-// A path parameter is positional. Errors are a closed taxonomy of `Error<E>`.
-let pet = client.get_pet("1".to_owned()).await?.into_inner();
+// A path parameter is positional. Every method takes `Option<…Params>`, so pass `None` when
+// there is nothing to set. Errors are a closed taxonomy of `Error<E>`.
+let pet = client.get_pet("1".to_owned(), None).await?.into_inner();
 assert_eq!(pet.status, types::Status::Available);
 # Ok(())
 # }

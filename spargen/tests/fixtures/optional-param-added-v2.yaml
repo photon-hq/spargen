@@ -1,0 +1,65 @@
+openapi: 3.1.0
+info: { title: Widgets, version: 1.0.0 }
+# The first version plus one optional parameter on every operation, and one more documented
+# response header. Each is a compatible change to the contract, so no call written against the
+# first version may stop compiling.
+paths:
+  /widgets:
+    get:
+      operationId: listWidgets
+      parameters:
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: Listed
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Widget' } }
+    post:
+      operationId: createWidget
+      parameters:
+        - { name: Idempotency-Key, in: header, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Widget' }
+      responses:
+        '201':
+          description: Created
+          headers:
+            Location: { required: true, schema: { type: string } }
+            Request-Id: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+  /widgets/{widgetId}:
+    get:
+      operationId: getWidget
+      parameters:
+        - { name: widgetId, in: path, required: true, schema: { type: string } }
+        - { name: expand, in: query, schema: { type: boolean } }
+      responses:
+        '200':
+          description: Found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+  /widgets/{widgetId}/parts/{partId}:
+    get:
+      operationId: getPart
+      parameters:
+        - { name: widgetId, in: path, required: true, schema: { type: string } }
+        - { name: partId, in: path, required: true, schema: { type: string } }
+        - { name: If-None-Match, in: header, schema: { type: string } }
+      responses:
+        '204': { description: Found }
+components:
+  schemas:
+    Widget:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+      additionalProperties: false

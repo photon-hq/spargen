@@ -15,21 +15,33 @@ operations (12):
   push
   show
   version
-types (74):
+types (86):
   BlockingClient
   ChatError
+  ChatParams
   Client
   CopyError
+  CopyParams
   CreateError
+  CreateParams
   DeleteError
+  DeleteParams
   EmbedError
+  EmbedParams
   GenerateError
+  GenerateParams
   ListError
+  ListParams
   PsError
+  PsParams
   PullError
+  PullParams
   PushError
+  PushParams
   ShowError
+  ShowParams
   VersionError
+  VersionParams
   types::ChatMessage
   types::ChatMessagerole
   types::ChatRequest
