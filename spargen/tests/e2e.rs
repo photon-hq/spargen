@@ -497,8 +497,9 @@ fn named_path_params_take_two_or_more_path_parameters_by_name() {
 /// a caller already uses. Every method takes `Option<…Params>` even with no optional parameter, and
 /// `…Params` and the response-header structs are `#[non_exhaustive]`, so the calls below, written
 /// against the first contract in another crate, compile unchanged against the second, which adds
-/// an optional parameter to every operation and a documented response header. Both clients pass
-/// Clippy, including a method whose extra argument takes it to eight.
+/// an optional parameter to every operation and a documented response header. Both generated
+/// crates, async and blocking clients alike, pass Clippy, including a method whose extra argument
+/// takes it to eight.
 #[test]
 fn an_added_optional_parameter_keeps_every_signature_and_call() {
     let temp = tempfile::tempdir().unwrap();
@@ -586,6 +587,7 @@ fn an_added_optional_parameter_keeps_every_signature_and_call() {
         .args([
             "clippy",
             "--workspace",
+            "--all-features",
             "--exclude",
             "literal_v2",
             "--",
