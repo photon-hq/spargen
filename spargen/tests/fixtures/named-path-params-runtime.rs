@@ -47,7 +47,7 @@ mod named_path_params_tests {
             item_id: "item-2".to_owned(),
         };
         assert_eq!(
-            sent(&backend, client.replace_item(path, 7, &body)),
+            sent(&backend, client.replace_item(path, 7, None, &body)),
             "https://example.test/orgs/org-2/items/item-2?revision=7"
         );
         let path = DeleteNotePath {
@@ -57,7 +57,7 @@ mod named_path_params_tests {
             path: "p".to_owned(),
         };
         assert_eq!(
-            sent(&backend, client.delete_note(path)),
+            sent(&backend, client.delete_note(path, None)),
             "https://example.test/orgs/o/items/i/notes/t/p"
         );
         let path = GetCopiedItemPath {
@@ -65,7 +65,7 @@ mod named_path_params_tests {
             item_id: "i".to_owned(),
         };
         assert_eq!(
-            sent(&backend, client.get_copied_item(path)),
+            sent(&backend, client.get_copied_item(path, None)),
             "https://example.test/orgs/o/copies/o/items/i"
         );
         // The path's itemId never stands in for the required query argument of the same name.
@@ -74,7 +74,7 @@ mod named_path_params_tests {
             item_id: "path-item".to_owned(),
         };
         assert_eq!(
-            sent(&backend, client.list_item_links(path, "query-item".to_owned())),
+            sent(&backend, client.list_item_links(path, "query-item".to_owned(), None)),
             "https://example.test/orgs/o/items/path-item/links?itemId=query-item"
         );
         // Two path parameters of one Rust spelling are two fields, the second disambiguated.
@@ -84,7 +84,7 @@ mod named_path_params_tests {
             pair_id_fc5f0205: "snake".to_owned(),
         };
         assert_eq!(
-            sent(&backend, client.get_pair(path)),
+            sent(&backend, client.get_pair(path, None)),
             "https://example.test/orgs/o/pairs/camel/snake"
         );
     }
@@ -94,7 +94,7 @@ mod named_path_params_tests {
         let backend = Arc::new(CaptureUrl::default());
         let client = Client::with_backend(backend.clone(), "https://example.test").unwrap();
         assert_eq!(
-            sent(&backend, client.get_org("org-3".to_owned())),
+            sent(&backend, client.get_org("org-3".to_owned(), None)),
             "https://example.test/orgs/org-3"
         );
     }

@@ -96,7 +96,7 @@ pub enum Framing {
 /// place of the usual `ResponseValue<T>`. Drive it manually:
 ///
 /// ```ignore
-/// let mut stream = client.watch_events().await?;
+/// let mut stream = client.watch_events(None).await?;
 /// while let Some(item) = stream.next().await {
 ///     let event = item?; // a decoded `T`, or an `Error` on a decode/transport failure
 /// }

@@ -220,7 +220,6 @@ pub(crate) fn emit_client(api: &Api, names: &Names, options: &CodegenOptions) ->
     let params = api
         .operations
         .iter()
-        .filter(|operation| operation.params.iter().any(|param| !param.required))
         .map(|operation| emit_params_struct(operation, names, options));
     let path_structs = api
         .operations
@@ -269,7 +268,7 @@ pub(crate) fn emit_client(api: &Api, names: &Names, options: &CodegenOptions) ->
         }
 
         #[forbid(unsafe_code)]
-        #[allow(dead_code, unused_mut, unused_variables, clippy::result_large_err, clippy::deref_addrof, clippy::needless_borrow, clippy::needless_borrows_for_generic_args, clippy::redundant_closure_call, clippy::get_first, clippy::explicit_auto_deref)]
+        #[allow(dead_code, unused_mut, unused_variables, clippy::result_large_err, clippy::too_many_arguments, clippy::deref_addrof, clippy::needless_borrow, clippy::needless_borrows_for_generic_args, clippy::redundant_closure_call, clippy::get_first, clippy::explicit_auto_deref)]
         impl Client {
             pub fn new(base_url: &str) -> Result<Self, support::Error<std::convert::Infallible>> {
                 Self::with_client(reqwest::Client::new(), base_url)
@@ -383,10 +382,7 @@ pub(crate) fn emit_operation(
                 }
             } else {
                 let ident = param_ident(param, crate::name::IdentRole::Field);
-                let params_binding = bindings
-                    .params
-                    .as_ref()
-                    .expect("optional parameters argument allocated");
+                let params_binding = &bindings.params;
                 // An optional parameter's field is a single `Option<String>` whether or not it is
                 // nullable (absent and `null` both collapse to `None`), so the value bound below is
                 // already a plain `&String`.
@@ -442,10 +438,7 @@ pub(crate) fn emit_operation(
         .map(|param| {
             let name = param.name.clone();
             let ident = param_ident(param, crate::name::IdentRole::Field);
-            let params_binding = bindings
-                .params
-                .as_ref()
-                .expect("optional parameters argument allocated");
+            let params_binding = &bindings.params;
             let serialize = query_param_tokens(param, &name, quote! { value }, query_binding);
             quote! {
                 if let Some(value) = #params_binding
@@ -493,10 +486,7 @@ pub(crate) fn emit_operation(
         .filter(|parameter| !parameter.required && parameter.location == ParamLoc::QueryString)
         .map(|parameter| {
             let ident = param_ident(parameter, crate::name::IdentRole::Field);
-            let params_binding = bindings
-                .params
-                .as_ref()
-                .expect("optional parameters argument allocated");
+            let params_binding = &bindings.params;
             let serialize = querystring_param_tokens(
                 parameter,
                 quote! { value },
@@ -530,10 +520,7 @@ pub(crate) fn emit_operation(
             let name = param.name.clone();
             let ident = param_ident(param, crate::name::IdentRole::Field);
             let value = param_value_tokens(param, quote! { value });
-            let params_binding = bindings
-                .params
-                .as_ref()
-                .expect("optional parameters argument allocated");
+            let params_binding = &bindings.params;
             quote! {
                 if let Some(value) = #params_binding
                     .as_ref()
@@ -565,10 +552,7 @@ pub(crate) fn emit_operation(
         .map(|param| {
             let name = param.name.clone();
             let ident = param_ident(param, crate::name::IdentRole::Field);
-            let params_binding = bindings
-                .params
-                .as_ref()
-                .expect("optional parameters argument allocated");
+            let params_binding = &bindings.params;
             let serialize = cookie_param_tokens(param, &name, quote! { value }, cookies_binding);
             quote! {
                 if let Some(value) = #params_binding
@@ -1139,10 +1123,9 @@ fn operation_args(
         args.push(quote! { #ident: #ty });
         forwards.push(quote! { #ident });
     }
-    if let Some(params_binding) = &bindings.params {
-        args.push(quote! { #params_binding: Option<#params_ident> });
-        forwards.push(quote! { #params_binding });
-    }
+    let params_binding = &bindings.params;
+    args.push(quote! { #params_binding: Option<#params_ident> });
+    forwards.push(quote! { #params_binding });
     if let Some((ty, required)) = operation.request_body.as_ref().and_then(|body| {
         body.ty
             .map(|ty| (ty_tokens(ty, names, options, true), body.required))
@@ -1243,7 +1226,7 @@ pub(crate) fn emit_blocking_client(
 
             #[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
             #[forbid(unsafe_code)]
-            #[allow(dead_code, unused_mut, unused_variables, clippy::result_large_err, clippy::deref_addrof, clippy::needless_borrow, clippy::needless_borrows_for_generic_args, clippy::redundant_closure_call, clippy::get_first, clippy::explicit_auto_deref)]
+            #[allow(dead_code, unused_mut, unused_variables, clippy::result_large_err, clippy::too_many_arguments, clippy::deref_addrof, clippy::needless_borrow, clippy::needless_borrows_for_generic_args, clippy::redundant_closure_call, clippy::get_first, clippy::explicit_auto_deref)]
             impl BlockingClient {
             /// Build a blocking client over a fresh default `reqwest::Client`.
             pub fn new(base_url: &str) -> Result<Self, support::Error<std::convert::Infallible>> {
@@ -1476,6 +1459,7 @@ fn emit_response_headers(
             #[doc = #doc]
             #[allow(dead_code)]
             #[derive(Debug, Clone)]
+            #[non_exhaustive]
             pub struct #ident {
                 #(#fields),*
             }
@@ -2396,8 +2380,12 @@ fn emit_path_struct(
 
 /// Emit an operation's optional-parameters `…Params` struct (deriving `Default`, public fields)
 /// plus an `impl` of fluent `#[must_use]` consuming setters — one per optional param, named after
-/// its field (see [`setter_idents`] for the trait-method exception) — so callers can write
-/// `…Params::default().foo(x).bar(y)` instead of a struct literal.
+/// its field (see [`setter_idents`] for the trait-method exception) — so callers write
+/// `…Params::default().foo(x).bar(y)`.
+///
+/// Every operation gets one, even with no optional parameter today, and it is `#[non_exhaustive]`:
+/// a later optional parameter is then a new field and setter rather than a new method argument or
+/// a new field in callers' struct literals, so adding it is not a breaking change.
 pub(crate) fn emit_params_struct(
     operation: &Operation,
     names: &Names,
@@ -2407,6 +2395,19 @@ pub(crate) fn emit_params_struct(
         .params_structs
         .get(&operation.id)
         .expect("params name allocated");
+    let method = names
+        .operations
+        .get(&operation.id)
+        .expect("operation name allocated");
+    let doc = normalize_rustdoc(&format!(
+        "The optional parameters of `{}`.",
+        method.as_str()
+    ));
+    let build_doc = normalize_rustdoc(&format!(
+        "Build it from `{}::default()` with one setter per parameter. A parameter added \
+         later becomes a new field and setter here, so the method's arguments stay the same.",
+        ident.as_str()
+    ));
     let optional: Vec<&crate::ir::Parameter> = operation
         .params
         .iter()
@@ -2474,19 +2475,28 @@ pub(crate) fn emit_params_struct(
             }
         }
     });
+    let setters = (!optional.is_empty()).then(|| {
+        quote! {
+            // Setters named after fields can trip `wrong_self_convention` when a param is named
+            // `is_*`/`to_*`/etc.; a consuming builder setter is the intended shape, so allow it.
+            #[allow(dead_code, clippy::wrong_self_convention)]
+            impl #ident {
+                #(#setters)*
+            }
+        }
+    });
     quote! {
+        #[doc = #doc]
+        #[doc = ""]
+        #[doc = #build_doc]
         #[allow(dead_code)]
         #[derive(Debug, Clone, Default, serde::Serialize)]
+        #[non_exhaustive]
         pub struct #ident {
             #(#fields)*
         }
 
-        // Setters named after fields can trip `wrong_self_convention` when a param is named
-        // `is_*`/`to_*`/etc.; a consuming builder setter is the intended shape, so allow it here.
-        #[allow(dead_code, clippy::wrong_self_convention)]
-        impl #ident {
-            #(#setters)*
-        }
+        #setters
     }
 }
 

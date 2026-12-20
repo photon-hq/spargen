@@ -1,0 +1,69 @@
+openapi: 3.1.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    get:
+      operationId: listWidgets
+      parameters:
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: Listed
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Widget' } }
+    post:
+      operationId: createWidget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Widget' }
+      responses:
+        '201':
+          description: Created
+          headers:
+            Location: { required: true, schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+  /widgets/{widgetId}:
+    get:
+      operationId: getWidget
+      parameters:
+        - { name: widgetId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+  /widgets/{widgetId}/parts/{partId}:
+    get:
+      operationId: getPart
+      parameters:
+        - { name: widgetId, in: path, required: true, schema: { type: string } }
+        - { name: partId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Found }
+  /widgets/search:
+    get:
+      operationId: searchWidgets
+      # Six required parameters: with `self` and `params`, eight arguments.
+      parameters:
+        - { name: color, in: query, required: true, schema: { type: string } }
+        - { name: shape, in: query, required: true, schema: { type: string } }
+        - { name: size, in: query, required: true, schema: { type: string } }
+        - { name: owner, in: query, required: true, schema: { type: string } }
+        - { name: region, in: query, required: true, schema: { type: string } }
+        - { name: X-Tenant, in: header, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Searched }
+components:
+  schemas:
+    Widget:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+      additionalProperties: false

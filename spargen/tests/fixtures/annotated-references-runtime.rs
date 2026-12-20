@@ -12,7 +12,7 @@ mod annotated_reference_tests {
     #[test]
     fn endpoint_keeps_the_timestamp_response_type() {
         let client = Client::new("https://example.test").unwrap();
-        timestamp_response(client.get_timestamp());
+        timestamp_response(client.get_timestamp(None));
     }
 
     #[test]

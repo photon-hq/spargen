@@ -32,7 +32,7 @@ pub use synth::synth_operation_id;
 pub struct Names {
     /// Method name per operation.
     pub operations: HashMap<OperationId, Ident>,
-    /// Optional-parameters `…Params` struct name per operation.
+    /// Optional-parameters `…Params` struct name per operation. Every operation has one.
     pub params_structs: HashMap<OperationId, Ident>,
     /// Path-parameters `…Path` struct name per operation that takes its path parameters by name
     /// ([`NameOptions::named_path_params`] and two or more path parameters). An operation absent
@@ -86,8 +86,9 @@ pub struct Names {
 /// Generator-owned bindings emitted inside one operation method.
 #[derive(Debug)]
 pub struct OperationBindings {
-    /// The optional-parameters struct argument, when one is emitted.
-    pub params: Option<Ident>,
+    /// The optional-parameters struct argument. Every operation takes one, even with no optional
+    /// parameter today, so adding one never changes the method's arguments.
+    pub params: Ident,
     /// The request-body argument, when one is emitted.
     pub body: Option<Ident>,
     /// Mutable path assembled before URL construction.
@@ -536,11 +537,7 @@ pub fn allocate(api: &Api, options: &NameOptions, diags: &mut Diagnostics) -> Na
                 .path_struct_fields
                 .insert(operation.id.clone(), fields);
         }
-        let params = operation
-            .params
-            .iter()
-            .any(|parameter| !parameter.required)
-            .then(|| binding_scope.alloc("params", IdentRole::Param, pointer));
+        let params = binding_scope.alloc("params", IdentRole::Param, pointer);
         let body = operation
             .request_body
             .as_ref()

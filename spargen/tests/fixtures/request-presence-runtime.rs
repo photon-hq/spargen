@@ -97,7 +97,7 @@ mod request_presence_tests {
             body.optional_nullable = state;
             let backend = Arc::new(CaptureRequest::default());
             let client = Client::with_backend(backend.clone(), "https://example.test").unwrap();
-            let mut future = std::pin::pin!(client.change(&body));
+            let mut future = std::pin::pin!(client.change(None, &body));
             assert!(future
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
