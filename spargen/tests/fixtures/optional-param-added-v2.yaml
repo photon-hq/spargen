@@ -55,6 +55,20 @@ paths:
         - { name: If-None-Match, in: header, schema: { type: string } }
       responses:
         '204': { description: Found }
+  /widgets/search:
+    get:
+      operationId: searchWidgets
+      # Six required parameters: with `self` and `params`, eight arguments.
+      parameters:
+        - { name: color, in: query, required: true, schema: { type: string } }
+        - { name: shape, in: query, required: true, schema: { type: string } }
+        - { name: size, in: query, required: true, schema: { type: string } }
+        - { name: owner, in: query, required: true, schema: { type: string } }
+        - { name: region, in: query, required: true, schema: { type: string } }
+        - { name: X-Tenant, in: header, required: true, schema: { type: string } }
+        - { name: sort, in: query, schema: { type: string } }
+      responses:
+        '204': { description: Searched }
 components:
   schemas:
     Widget:

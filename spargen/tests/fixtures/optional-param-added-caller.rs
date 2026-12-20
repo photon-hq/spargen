@@ -24,5 +24,11 @@ pub async fn call(client: &widgets::Client) -> Result<(), Box<dyn std::error::Er
         part_id: "p-1".to_owned(),
     };
     client.get_part(path, None).await?;
+
+    let [color, shape, size, owner, region, tenant] = ["red", "round", "s", "ada", "eu", "t-1"]
+        .map(str::to_owned);
+    client
+        .search_widgets(color, shape, size, owner, region, tenant, None)
+        .await?;
     Ok(())
 }

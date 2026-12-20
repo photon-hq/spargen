@@ -95,9 +95,12 @@ Every method takes `params: Option<…Params>` after its required arguments and 
 body, including an operation with no optional parameter yet (its `…Params` struct has no fields).
 The struct derives `Default` and is `#[non_exhaustive]`, so callers build it with
 `…Params::default()` and its setters rather than a struct literal. An optional parameter the API
-adds later is then a new field and setter, and the method's signature and every existing call stay
-the same. The documented response-header structs are `#[non_exhaustive]` for the same reason: they
-are read through `from_headers` or `from_response`, and a newly documented header is a new field.
+adds later is then a new field and setter, and the method's arguments stay the same. The documented
+response-header structs are `#[non_exhaustive]` for the same reason: they are read through
+`from_headers` or `from_response`, and a newly documented header is a new field. Rust applies
+`#[non_exhaustive]` only to other crates, so where the client is generated into the calling crate
+(`include!` or `generate_api!`), a struct literal still compiles there and breaks when the struct
+gains a field: use the setters there too.
 
 Required parameters are positional method arguments in the order of the operation's `parameters`
 list, which OpenAPI gives no meaning. With `named_path_params` on (`Spec::named_path_params(true)`

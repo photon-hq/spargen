@@ -74,7 +74,7 @@ the version it emits, and the idioms spargen handles.
   `params: Option<…Params>`, then the body, `Result<ResponseValue<T>, Error<E>>` out. Every
   operation takes the `…Params` argument, even with no optional parameter yet, and the struct is
   `#[non_exhaustive]` and built with `…Params::default()` and its setters, so an optional
-  parameter the API adds later never changes a method's arguments or breaks a caller.
+  parameter the API adds later never changes a method's arguments.
   With `named_path_params` on, an operation with two or more path parameters takes them by name
   in a per-operation `…Path` struct instead, so their order cannot be swapped.
 - `Client::with_credential(scheme, credential)` registers static secrets (via
