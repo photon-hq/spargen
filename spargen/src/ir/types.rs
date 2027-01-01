@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use indexmap::IndexMap;
 
 use crate::diag::{JsonPointer, Provenance};
@@ -97,6 +99,35 @@ impl TypeGraph {
                 def.positional = Some(reason);
             }
         }
+    }
+
+    /// The types reached from `roots` through fields, overflow maps, items, variants and union
+    /// constraints, the roots included.
+    pub fn reachable(&self, roots: impl IntoIterator<Item = TypeId>) -> BTreeSet<TypeId> {
+        let mut pending: Vec<TypeId> = roots.into_iter().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.get(id).map(|def| &def.kind) {
+                Some(TypeKind::Struct(object)) => {
+                    pending.extend(object.fields.iter().map(|field| field.ty.id));
+                    if let AdditionalProps::Typed(ty) = &object.additional {
+                        pending.push(ty.id);
+                    }
+                }
+                Some(TypeKind::Array(ty)) => pending.push(ty.id),
+                Some(TypeKind::Tuple(items)) => pending.extend(items.iter().map(|ty| ty.id)),
+                Some(TypeKind::Union(union)) => {
+                    pending.extend(union.variants.iter().map(|variant| variant.ty.id));
+                    // A value also passes through each constraint (`allOf [<union>, <constraint>]`).
+                    pending.extend(union.constraints.iter().map(|ty| ty.id));
+                }
+                _ => {}
+            }
+        }
+        seen
     }
 
     /// Iterate `(id, def)` pairs in insertion order.

@@ -10,14 +10,15 @@ use crate::ir::{
     JsonCategory, MediaType, Operation, ParamLoc, Prim, ScalarRepr, ScalarValue, SecurityScheme,
     SuccessShape, Ty, TypeDef, TypeId, TypeKind, UnionMode, UnionStrategy,
 };
-use crate::name::{Names, OperationBindings};
+use crate::name::{Names, RequestBuilderNames};
 
 use super::CodegenOptions;
 
 /// Emit the `types` (models) module for every type in the graph, in deterministic order.
 pub(crate) fn emit_models(api: &Api, names: &Names, options: &CodegenOptions) -> TokenStream {
     let requests = request_model_types(api);
-    let closed_enums = request_only_types(api);
+    let sent = api.request_types();
+    let received = api.response_types();
     // Only named types get an item. Inline types are spelled out where they are used, and a type
     // with no name at all is a lowering by-product nothing in the API reaches.
     let items = api
@@ -31,8 +32,11 @@ pub(crate) fn emit_models(api: &Api, names: &Names, options: &CodegenOptions) ->
                 api,
                 names,
                 options,
-                requests.contains(&id),
-                !closed_enums.contains(&id),
+                TypeUse {
+                    request_model: requests.contains(&id),
+                    sent: sent.contains(&id),
+                    received: received.contains(&id),
+                },
             )
         });
     let presence_helper = api.types.iter().any(|(_, def)| matches!(def.kind, TypeKind::Struct(_))).then(|| {
@@ -75,6 +79,7 @@ pub(crate) fn emit_models(api: &Api, names: &Names, options: &CodegenOptions) ->
         }
     }
     let field_helpers = field_helpers.into_values();
+    let builders = emit_model_builders(&sent, api, names, options);
     quote! {
         #[forbid(unsafe_code)]
         #[allow(dead_code, unused_imports, clippy::deref_addrof, clippy::needless_borrow, clippy::needless_borrows_for_generic_args, clippy::redundant_closure_call, clippy::get_first, clippy::explicit_auto_deref)]
@@ -88,6 +93,8 @@ pub(crate) fn emit_models(api: &Api, names: &Names, options: &CodegenOptions) ->
 
             #(#items)*
         }
+
+        #builders
     }
 }
 
@@ -122,72 +129,6 @@ fn request_model_types(api: &Api) -> BTreeSet<TypeId> {
     seen
 }
 
-/// The types reached from the given roots through fields, overflow maps, items, variants and
-/// union constraints.
-fn reachable_types(roots: impl IntoIterator<Item = TypeId>, api: &Api) -> BTreeSet<TypeId> {
-    let mut pending: Vec<TypeId> = roots.into_iter().collect();
-    let mut seen = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        match api.types.get(id).map(|def| &def.kind) {
-            Some(TypeKind::Struct(object)) => {
-                pending.extend(object.fields.iter().map(|field| field.ty.id));
-                if let AdditionalProps::Typed(ty) = &object.additional {
-                    pending.push(ty.id);
-                }
-            }
-            Some(TypeKind::Array(ty)) => pending.push(ty.id),
-            Some(TypeKind::Tuple(items)) => pending.extend(items.iter().map(|ty| ty.id)),
-            Some(TypeKind::Union(union)) => {
-                pending.extend(union.variants.iter().map(|variant| variant.ty.id));
-                // A value also passes through each constraint (`allOf [<union>, <constraint>]`).
-                pending.extend(union.constraints.iter().map(|ty| ty.id));
-            }
-            _ => {}
-        }
-    }
-    seen
-}
-
-/// The types only requests use (bodies and parameters), never a response body or header. Their
-/// string enums stay closed: a client sends only the values the contract lists. Every other string
-/// enum of two or more values is open, so a value the server adds later still decodes.
-fn request_only_types(api: &Api) -> BTreeSet<TypeId> {
-    let requests = reachable_types(
-        api.operations.iter().flat_map(|operation| {
-            let body = operation
-                .request_body
-                .as_ref()
-                .and_then(|body| body.ty.map(|ty| ty.id));
-            body.into_iter()
-                .chain(operation.params.iter().map(|param| param.ty.id))
-        }),
-        api,
-    );
-    let responses = reachable_types(
-        api.operations.iter().flat_map(|operation| {
-            operation
-                .responses
-                .by_status
-                .iter()
-                .map(|(_, response)| response)
-                .chain(operation.responses.default.as_ref())
-                .flat_map(|response| {
-                    response
-                        .body
-                        .map(|ty| ty.id)
-                        .into_iter()
-                        .chain(response.headers.iter().map(|header| header.ty.id))
-                })
-                .collect::<Vec<_>>()
-        }),
-        api,
-    );
-    requests.difference(&responses).copied().collect()
-}
-
 /// The declared security schemes, rendered as rustdoc for `with_credential`.
 ///
 /// This is the one place a caller chooses what to register, so it is where the scheme's own
@@ -217,11 +158,10 @@ fn scheme_doc_lines(api: &Api) -> Vec<TokenStream> {
 /// Emit the `Client` struct and its `new` / `with_client` constructors.
 pub(crate) fn emit_client(api: &Api, names: &Names, options: &CodegenOptions) -> TokenStream {
     let scheme_docs = scheme_doc_lines(api);
-    let params = api
+    let builders = api
         .operations
         .iter()
-        .filter(|operation| operation.params.iter().any(|param| !param.required))
-        .map(|operation| emit_params_struct(operation, names, options));
+        .map(|operation| emit_request_builder(operation, api, names, options));
     let path_structs = api
         .operations
         .iter()
@@ -237,7 +177,7 @@ pub(crate) fn emit_client(api: &Api, names: &Names, options: &CodegenOptions) ->
     let methods = api
         .operations
         .iter()
-        .map(|operation| emit_operation(operation, api, names, options));
+        .map(|operation| emit_operation(operation, names, options, quote! { Client }));
     let response_headers = api
         .operations
         .iter()
@@ -255,8 +195,20 @@ pub(crate) fn emit_client(api: &Api, names: &Names, options: &CodegenOptions) ->
         }
     });
     quote! {
-        #(#params)*
         #(#path_structs)*
+        // One lexical lint scope for every request builder: its methods are named after the document,
+        // and its request-building code is uniform rather than minimal.
+        #[forbid(unsafe_code)]
+        #[allow(dead_code, deprecated, unused_imports, unused_mut, unused_variables, clippy::result_large_err, clippy::deref_addrof, clippy::needless_borrow, clippy::needless_borrows_for_generic_args, clippy::redundant_closure_call, clippy::get_first, clippy::explicit_auto_deref, clippy::should_implement_trait, clippy::wrong_self_convention)]
+        mod __spargen_requests {
+            use super::*;
+
+            #(#builders)*
+        }
+
+        #[allow(unused_imports)]
+        pub use __spargen_requests::*;
+
         #(#errors)*
         #(#response_enums)*
         #(#response_headers)*
@@ -321,141 +273,387 @@ pub(crate) fn emit_client(api: &Api, names: &Names, options: &CodegenOptions) ->
     }
 }
 
-/// Emit one operation method — a thin `#[inline]` shim over the non-generic `support` dispatch
-/// routines, so per-operation code stays tiny.
-pub(crate) fn emit_operation(
+/// Emit one operation method of `client` (`Client` or `BlockingClient`): it takes the operation's
+/// path parameters and returns its request builder. Nothing else is an argument, because every other
+/// input can be added, or stop being required, in a compatible change to the document.
+fn emit_operation(
+    operation: &Operation,
+    names: &Names,
+    options: &CodegenOptions,
+    client: TokenStream,
+) -> TokenStream {
+    let method_ident = names
+        .operations
+        .get(&operation.id)
+        .expect("operation name allocated");
+    let request = request_builder_names(operation, names);
+    let builder = &request.builder;
+    let client_field = &request.client;
+    let docs = doc_tokens(&operation.docs);
+    let deprecated = operation.deprecated.then(|| quote! { #[deprecated] });
+    let path = path_fields(operation, names, options);
+    let args = path.iter().map(|(ident, ty)| quote! { #ident: #ty });
+    let kept = path.iter().map(|(ident, _)| ident);
+    let unset = setter_params(operation, request)
+        .map(|(_, ident)| ident)
+        .chain(request_body(operation).map(|_| &request.body));
+    quote! {
+        #docs
+        #deprecated
+        #[inline]
+        pub fn #method_ident(&self, #(#args),*) -> #builder<'_, #client> {
+            #builder {
+                #client_field: self,
+                #(#kept,)*
+                #(#unset: None,)*
+            }
+        }
+    }
+}
+
+fn request_builder_names<'a>(operation: &Operation, names: &'a Names) -> &'a RequestBuilderNames {
+    names
+        .request_builders
+        .get(&operation.id)
+        .expect("request builder names allocated")
+}
+
+/// The parameters a request builder has a setter for (all but the path parameters), each with the
+/// name of its field.
+fn setter_params<'a>(
+    operation: &'a Operation,
+    request: &'a RequestBuilderNames,
+) -> impl Iterator<Item = (&'a crate::ir::Parameter, &'a crate::name::Ident)> {
+    operation
+        .params
+        .iter()
+        .zip(&request.params)
+        .filter(|(param, _)| param.location != ParamLoc::Path)
+}
+
+/// The argument type of a setter for a value of type `ty`, and the expression turning its `value`
+/// argument into that type. Both stay the same, or keep taking what they took, when the document
+/// relaxes the value:
+///
+/// - a nullable value is accepted bare or as an `Option`, so one that becomes nullable still
+///   accepts its bare form;
+/// - boxing only breaks a type cycle, which a field added elsewhere can start or end, so the plain
+///   value is taken and boxed here.
+fn setter_value(ty: Ty, names: &Names, options: &CodegenOptions) -> (TokenStream, TokenStream) {
+    let plain = Ty {
+        boxed: false,
+        nullable: false,
+        ..ty
+    };
+    let plain = ty_tokens(plain, names, options, true);
+    match (ty.nullable, ty.boxed) {
+        (false, false) => (plain, quote! { value }),
+        (false, true) => (plain, quote! { Box::new(value) }),
+        (true, false) => (
+            quote! { impl Into<Option<#plain>> },
+            quote! { value.into() },
+        ),
+        (true, true) => (
+            quote! { impl Into<Option<#plain>> },
+            quote! { value.into().map(Box::new) },
+        ),
+    }
+}
+
+/// The name of an operation's `…Error` type.
+fn error_type_ident<'a>(operation: &Operation, names: &'a Names) -> &'a crate::name::Ident {
+    names
+        .error_types
+        .get(&operation.id)
+        .expect("error type name allocated")
+}
+
+/// The name of the `…Response` enum of an operation that documents several success statuses.
+fn response_enum_ident<'a>(operation: &Operation, names: &'a Names) -> &'a crate::name::Ident {
+    names
+        .response_enums
+        .get(&operation.id)
+        .expect("response enum name allocated")
+}
+
+/// The path parameters in URL template order, each with its allocated name.
+fn path_params<'a>(
+    operation: &'a Operation,
+    request: &'a RequestBuilderNames,
+) -> Vec<(&'a crate::ir::Parameter, &'a crate::name::Ident)> {
+    operation
+        .path_params_in_template_order()
+        .into_iter()
+        .map(|param| {
+            let index = operation
+                .params
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, param))
+                .expect("a path parameter is one of the operation's parameters");
+            (param, &request.params[index])
+        })
+        .collect()
+}
+
+/// The method arguments carrying the path parameters, which are also the builder's fields: the
+/// `…Path` struct when the operation has one, otherwise one argument per path parameter in the order
+/// of the operation's `parameters` list.
+fn path_fields<'a>(
+    operation: &Operation,
+    names: &'a Names,
+    options: &CodegenOptions,
+) -> Vec<(&'a crate::name::Ident, TokenStream)> {
+    let request = request_builder_names(operation, names);
+    if let Some(path_struct) = names.path_structs.get(&operation.id) {
+        return vec![(&request.path, quote! { #path_struct })];
+    }
+    operation
+        .params
+        .iter()
+        .zip(&request.params)
+        .filter(|(param, _)| param.location == ParamLoc::Path)
+        .map(|(param, ident)| (ident, ty_tokens(param.ty, names, options, true)))
+        .collect()
+}
+
+/// The request body, when it lowered to a type. Only such a body can be set.
+fn request_body(operation: &Operation) -> Option<(&crate::ir::RequestBody, Ty)> {
+    operation
+        .request_body
+        .as_ref()
+        .and_then(|body| body.ty.map(|ty| (body, ty)))
+}
+
+/// Emit an operation's request builder: the values of one call, a setter per query, header and
+/// cookie parameter and for the body, and `send`.
+///
+/// A required value has a setter like any other, and `send` refuses the request when it is unset.
+/// Its setter takes the same type as an optional one's, so a value that stops being required leaves
+/// every caller as it was.
+///
+/// The builder is generic over the client so `Client` and `BlockingClient` share it; each
+/// contributes its own `send` (see [`emit_blocking_send`]).
+fn emit_request_builder(
     operation: &Operation,
     api: &Api,
     names: &Names,
     options: &CodegenOptions,
 ) -> TokenStream {
-    let bindings = operation_bindings(operation, names);
-    let path_binding = &bindings.path;
-    let query_binding = &bindings.query;
-    let raw_query_binding = &bindings.raw_query;
-    let url_binding = &bindings.url;
-    let request_binding = &bindings.request;
-    let reconnect_request_binding = &bindings.reconnect_request;
-    let cookies_binding = &bindings.cookies;
+    let request = request_builder_names(operation, names);
+    let builder = &request.builder;
+    let client = &request.client;
+    let body_field = &request.body;
     let method_ident = names
         .operations
         .get(&operation.id)
         .expect("operation name allocated");
-    let error_ident = format_ident!("{}Error", to_pascal(method_ident.as_str()));
+    let (return_ok_ty, error_ty) = operation_return_ty(operation, names, options);
+    let path = path_fields(operation, names, options);
+    let path = path
+        .iter()
+        .map(|(ident, ty)| quote! { pub(super) #ident: #ty, });
+    let params = setter_params(operation, request).map(|(param, ident)| {
+        let ty = ty_tokens(param.ty, names, options, true);
+        quote! { pub(super) #ident: Option<#ty>, }
+    });
+    let body =
+        request_body(operation).map(|(body, ty)| (body, ty_tokens(ty, names, options, true)));
+    let body_slot = body
+        .as_ref()
+        .map(|(_, ty)| quote! { pub(super) #body_field: Option<&'a #ty>, });
+
+    let setters = setter_idents(
+        setter_params(operation, request).map(|(_, ident)| ident.token()),
+        // `with_` is kept for options of the call itself, which no parameter name can then claim.
+        |name| matches!(name, "body" | "send") || name.starts_with("with_"),
+    );
+    let setters = setter_params(operation, request)
+        .zip(setters)
+        .map(|((param, ident), setter)| {
+            let (ty, value) = setter_value(param.ty, names, options);
+            let omits_none = param.ty.nullable && !param.required;
+            let value = if omits_none {
+                quote! { #value.map(Some) }
+            } else {
+                quote! { Some(#value) }
+            };
+            let required = if param.required { "required " } else { "" };
+            let mut docs = vec![format!(
+                "Set the {required}`{}` {} parameter.",
+                param.name,
+                param.location.as_str()
+            )];
+            if omits_none {
+                docs.push("`None` leaves it out.".to_owned());
+            }
+            if param.deprecated {
+                docs.push("Deprecated per the spec.".to_owned());
+            }
+            if let Some(default) = &param.default_display {
+                docs.push(format!("Default: `{default}`."));
+            }
+            let docs = docs
+                .iter()
+                .map(|line| normalize_rustdoc(line))
+                .map(|line| quote! { #[doc = #line] });
+            quote! {
+                #(#docs)*
+                pub fn #setter(mut self, value: #ty) -> Self {
+                    self.#ident = #value;
+                    self
+                }
+            }
+        });
+    let body_setter = body.as_ref().map(|(body, ty)| {
+        let doc = if body.required {
+            "Set the required request body."
+        } else {
+            "Set the request body."
+        };
+        quote! {
+            #[doc = #doc]
+            pub fn body(mut self, value: &'a #ty) -> Self {
+                self.#body_field = Some(value);
+                self
+            }
+        }
+    });
+    let setters = {
+        let setters: Vec<_> = setters.chain(body_setter).collect();
+        let (declared, used) = match body {
+            Some(_) => (quote! { 'a, }, quote! { 'a }),
+            None => (quote! {}, quote! { '_ }),
+        };
+        (!setters.is_empty()).then(|| {
+            quote! {
+                impl<#declared C> #builder<#used, C> {
+                    #(#setters)*
+                }
+            }
+        })
+    };
+    let doc = normalize_rustdoc(&format!(
+        "The `{}` request. Set its values, then call `send`.",
+        method_ident.as_str().trim_start_matches("r#"),
+    ));
+    let has_required = setter_params(operation, request).any(|(param, _)| param.required)
+        || request_body(operation).is_some_and(|(body, _)| body.required);
+    let refusal = has_required.then(|| {
+        quote! {
+            ///
+            /// A required value that was not set is an `Error::RequestConstruction` naming it, and
+            /// nothing is sent.
+        }
+    });
+    let send = emit_send_body(operation, api, names, options);
+    quote! {
+        #[doc = #doc]
+        #[must_use = "a request is sent only when `send` is called"]
+        pub struct #builder<'a, C = Client> {
+            pub(super) #client: &'a C,
+            #(#path)*
+            #(#params)*
+            #body_slot
+        }
+
+        #setters
+
+        impl #builder<'_, Client> {
+            /// Send the request.
+            #refusal
+            // Inlined like the constructor: the caller's crate compiles the operations it uses,
+            // not this one all of them.
+            #[inline]
+            pub async fn send(self) -> Result<#return_ok_ty, support::Error<#error_ty>> {
+                #send
+            }
+        }
+    }
+}
+
+/// The body of a request builder's async `send`: refuse a missing value, build the request, attach
+/// auth, dispatch through the non-generic `support` routines and decode by status. Values stay in
+/// `self`, so no local can shadow one.
+fn emit_send_body(
+    operation: &Operation,
+    api: &Api,
+    names: &Names,
+    options: &CodegenOptions,
+) -> TokenStream {
+    let request = request_builder_names(operation, names);
+    let client_field = &request.client;
+    let error_ident = error_type_ident(operation, names);
     let reqwest_method = reqwest_method(&operation.method);
     let success_ty = success_type(operation, names, options);
     let error_ty = quote! { #error_ident };
-    let docs = doc_tokens(&operation.docs);
-    // Required parameters are positional method arguments with no attribute slot of their own, so a
-    // required parameter's `default` is surfaced in the method rustdoc instead.
-    let param_default_docs = param_default_docs_tokens(operation, names);
-    let deprecated = operation.deprecated.then(|| quote! { #[deprecated] });
 
-    // The typed argument list (required params, the optional-params struct, the body) is shared
-    // verbatim with the blocking shim so the two signatures can never drift.
-    let (args, _arg_names) = operation_args(operation, names, options);
-
-    // A constant parameter is a plain `String`; anything but the constant is refused before a
-    // request is built, so only the value the one-variant enum could express is ever sent.
-    let const_checks: Vec<TokenStream> = operation
-        .params
-        .iter()
-        .filter_map(|param| {
-            let value = names.consts.get(&param.ty.id)?;
-            let message = format!("parameter `{}` must be the constant {value:?}", param.name);
-            let refuse_other = |binding: TokenStream| {
-                quote! {
-                    if #binding != #value {
-                        return Err(support::Error::request_message(#message));
-                    }
-                }
-            };
-            if param.required {
-                let ident = required_param_binding(operation, names, param);
-                if param.ty.nullable {
-                    Some(quote! {
-                        if #ident.as_deref().is_some_and(|value| value != #value) {
-                            return Err(support::Error::request_message(#message));
-                        }
-                    })
-                } else {
-                    Some(refuse_other(quote! { #ident }))
-                }
-            } else {
-                let ident = param_ident(param, crate::name::IdentRole::Field);
-                let params_binding = bindings
-                    .params
-                    .as_ref()
-                    .expect("optional parameters argument allocated");
-                // An optional parameter's field is a single `Option<String>` whether or not it is
-                // nullable (absent and `null` both collapse to `None`), so the value bound below is
-                // already a plain `&String`.
-                let inner = refuse_other(quote! { value });
-                Some(quote! {
-                    if let Some(value) = #params_binding
-                        .as_ref()
-                        .and_then(|params| params.#ident.as_ref())
-                    {
-                        #inner
-                    }
-                })
+    // A constant parameter is a plain `String`; anything but the constant is refused, so only the
+    // value the one-variant enum could express is ever sent.
+    let const_check = |param: &crate::ir::Parameter, value: TokenStream| {
+        let constant = names.consts.get(&param.ty.id)?;
+        let message = format!(
+            "parameter `{}` must be the constant {constant:?}",
+            param.name
+        );
+        let differs = if param.ty.nullable {
+            quote! { #value.as_deref().is_some_and(|value| value != #constant) }
+        } else {
+            quote! { #value != #constant }
+        };
+        Some(quote! {
+            if #differs {
+                return Err(support::Error::request_message(#message));
             }
         })
-        .collect();
-    let path_init = operation.path.raw.clone();
-    let path_destructure = names.path_structs.get(&operation.id).map(|path_struct| {
-        let fields = names.path_struct_fields[&operation.id].iter().map(|field| {
-            let (name, local) = (&field.field, &field.local);
-            if name == local {
-                quote! { #name }
-            } else {
-                quote! { #name: #local }
-            }
-        });
-        quote! { let #path_struct { #(#fields),* } = #path_binding; }
-    });
-    let path_replacements = operation
-        .params
-        .iter()
-        .filter(|param| param.location == ParamLoc::Path)
-        .map(|param| {
-            let placeholder = format!("{{{}}}", param.name);
-            let ident = required_param_binding(operation, names, param);
-            let value = param_value_tokens(param, quote! { &#ident });
-            quote! {
-                #path_binding = #path_binding.replace(#placeholder, &#value);
-            }
-        });
-    let required_query = operation
-        .params
-        .iter()
-        .filter(|param| param.required && param.location == ParamLoc::Query)
-        .map(|param| {
-            let name = param.name.clone();
-            let ident = param_ident(param, crate::name::IdentRole::Param);
-            query_param_tokens(param, &name, quote! { &#ident }, query_binding)
-        });
-    let optional_query = operation
-        .params
-        .iter()
-        .filter(|param| !param.required && param.location == ParamLoc::Query)
-        .map(|param| {
-            let name = param.name.clone();
-            let ident = param_ident(param, crate::name::IdentRole::Field);
-            let params_binding = bindings
-                .params
-                .as_ref()
-                .expect("optional parameters argument allocated");
-            let serialize = query_param_tokens(param, &name, quote! { value }, query_binding);
-            quote! {
-                if let Some(value) = #params_binding
-                    .as_ref()
-                    .and_then(|params| params.#ident.as_ref())
-                {
-                    #serialize
+    };
+    // Run `write` on the value of every parameter in `location` that was set, refusing the request
+    // when a required one was not.
+    let write_params = |location: ParamLoc,
+                        write: &dyn Fn(&crate::ir::Parameter, TokenStream) -> TokenStream|
+     -> Vec<TokenStream> {
+        setter_params(operation, request)
+            .filter(|(param, _)| param.location == location)
+            .map(|(param, ident)| {
+                let check = const_check(param, quote! { value });
+                let write = write(param, quote! { value });
+                let refusal = param.required.then(|| {
+                    let message = format!("the required parameter `{}` was not set", param.name);
+                    quote! {
+                        else {
+                            return Err(support::Error::request_message(#message));
+                        }
+                    }
+                });
+                quote! {
+                    if let Some(value) = &self.#ident {
+                        #check
+                        #write
+                    } #refusal
                 }
+            })
+            .collect()
+    };
+    let path_init = operation.path.raw.clone();
+    let path_struct = names
+        .path_structs
+        .contains_key(&operation.id)
+        .then_some(&request.path);
+    let path_replacements = path_params(operation, request)
+        .into_iter()
+        .map(|(param, ident)| {
+            let placeholder = format!("{{{}}}", param.name);
+            let field = match path_struct {
+                Some(path) => quote! { self.#path.#ident },
+                None => quote! { self.#ident },
+            };
+            let check = const_check(param, field.clone());
+            let value = param_value_tokens(param, quote! { &#field });
+            quote! {
+                #check
+                path = path.replace(#placeholder, &#value);
             }
         });
+    let query = write_params(ParamLoc::Query, &query_param_tokens);
     let uses_querystring = operation
         .params
         .iter()
@@ -469,234 +667,109 @@ pub(crate) fn emit_operation(
     });
     let raw_query_init = uses_querystring.then(|| {
         if uses_json_querystring {
-            quote! { let mut #raw_query_binding: Option<String> = None; }
+            quote! { let mut raw_query: Option<String> = None; }
         } else {
-            quote! { let #raw_query_binding: Option<String> = None; }
+            quote! { let raw_query: Option<String> = None; }
         }
     });
-    let required_querystring = operation
-        .params
-        .iter()
-        .filter(|parameter| parameter.required && parameter.location == ParamLoc::QueryString)
-        .map(|parameter| {
-            let ident = param_ident(parameter, crate::name::IdentRole::Param);
-            querystring_param_tokens(
-                parameter,
-                quote! { &#ident },
-                query_binding,
-                raw_query_binding,
-            )
-        });
-    let optional_querystring = operation
-        .params
-        .iter()
-        .filter(|parameter| !parameter.required && parameter.location == ParamLoc::QueryString)
-        .map(|parameter| {
-            let ident = param_ident(parameter, crate::name::IdentRole::Field);
-            let params_binding = bindings
-                .params
-                .as_ref()
-                .expect("optional parameters argument allocated");
-            let serialize = querystring_param_tokens(
-                parameter,
-                quote! { value },
-                query_binding,
-                raw_query_binding,
-            );
-            quote! {
-                if let Some(value) = #params_binding
-                    .as_ref()
-                    .and_then(|params| params.#ident.as_ref())
-                {
-                    #serialize
-                }
-            }
-        });
-    let required_headers = operation
-        .params
-        .iter()
-        .filter(|param| param.required && param.location == ParamLoc::Header)
-        .map(|param| {
-            let name = param.name.clone();
-            let ident = param_ident(param, crate::name::IdentRole::Param);
-            let value = param_value_tokens(param, quote! { &#ident });
-            quote! { #request_binding = #request_binding.header(#name, #value); }
-        });
-    let optional_headers = operation
-        .params
-        .iter()
-        .filter(|param| !param.required && param.location == ParamLoc::Header)
-        .map(|param| {
-            let name = param.name.clone();
-            let ident = param_ident(param, crate::name::IdentRole::Field);
-            let value = param_value_tokens(param, quote! { value });
-            let params_binding = bindings
-                .params
-                .as_ref()
-                .expect("optional parameters argument allocated");
-            quote! {
-                if let Some(value) = #params_binding
-                    .as_ref()
-                    .and_then(|params| params.#ident.as_ref())
-                {
-                    #request_binding = #request_binding.header(#name, #value);
-                }
-            }
-        });
-    let has_cookies = operation
-        .params
-        .iter()
-        .any(|param| param.location == ParamLoc::Cookie);
-    let cookie_init =
-        has_cookies.then(|| quote! { let mut #cookies_binding: Vec<String> = Vec::new(); });
-    let required_cookies = operation
-        .params
-        .iter()
-        .filter(|param| param.required && param.location == ParamLoc::Cookie)
-        .map(|param| {
-            let name = param.name.clone();
-            let ident = param_ident(param, crate::name::IdentRole::Param);
-            cookie_param_tokens(param, &name, quote! { &#ident }, cookies_binding)
-        });
-    let optional_cookies = operation
-        .params
-        .iter()
-        .filter(|param| !param.required && param.location == ParamLoc::Cookie)
-        .map(|param| {
-            let name = param.name.clone();
-            let ident = param_ident(param, crate::name::IdentRole::Field);
-            let params_binding = bindings
-                .params
-                .as_ref()
-                .expect("optional parameters argument allocated");
-            let serialize = cookie_param_tokens(param, &name, quote! { value }, cookies_binding);
-            quote! {
-                if let Some(value) = #params_binding
-                    .as_ref()
-                    .and_then(|params| params.#ident.as_ref())
-                {
-                    #serialize
-                }
-            }
-        });
-    let cookie_attach = has_cookies.then(|| {
+    let querystring = write_params(ParamLoc::QueryString, &querystring_param_tokens);
+    let headers = write_params(ParamLoc::Header, &|param, value| {
+        let name = &param.name;
+        let value = param_value_tokens(param, value);
+        quote! { request = request.header(#name, #value); }
+    });
+    let cookies = write_params(ParamLoc::Cookie, &cookie_param_tokens);
+    let cookie_init = (!cookies.is_empty()).then(|| {
+        quote! { let mut cookies: Vec<String> = Vec::new(); }
+    });
+    let cookie_attach = (!cookies.is_empty()).then(|| {
         quote! {
-            if !#cookies_binding.is_empty() {
-                #request_binding = #request_binding.header(
-                    reqwest::header::COOKIE,
-                    #cookies_binding.join("; "),
-                );
+            if !cookies.is_empty() {
+                request = request.header(reqwest::header::COOKIE, cookies.join("; "));
             }
         }
     });
-    // A body the specification marks `required: false` arrives as `Option<&T>`, so the whole send
-    // block runs only when the caller supplied one. Only a body that lowered to a type takes an
-    // argument at all, so an untyped body is never wrapped.
-    let optional_body_binding = operation
-        .request_body
-        .as_ref()
-        .filter(|body| !body.required && body.ty.is_some())
-        .and(bindings.body.as_ref());
-    let body_send = if let Some((ty, media, encoding)) = operation
-        .request_body
-        .as_ref()
-        .and_then(|body| body.ty.map(|ty| (ty, body.media, body.encoding.clone())))
-    {
-        let body_binding = bindings
-            .body
-            .as_ref()
-            .expect("request body argument allocated");
-        let content_type = &operation
-            .request_body
-            .as_ref()
-            .expect("request body exists")
-            .content_type;
+    let body_send = request_body(operation).map(|(body, ty)| {
+        let content_type = &body.content_type;
         // A raw byte body (`bytes::Bytes`, from `format: binary` / `contentEncoding: base64`) is sent
         // as-is regardless of the declared media — `Bytes` is not `Display`, so it can never go
         // through `.to_string()`. This must be checked before the media match so a `text/plain` (or
         // any) media over a `Bytes` schema does not miscompile.
-        if matches!(
+        let write = if matches!(
             api.types.get(ty.id).map(|def| &def.kind),
             Some(TypeKind::Bytes)
         ) {
-            if media == MediaType::MultipartRelated {
+            if body.media == MediaType::MultipartRelated {
                 // The required Content-Type operation parameter was attached above and includes
                 // the boundary that frames these caller-preencoded bytes. Replacing it with the
                 // bare media essence here would make the multipart message invalid.
-                quote! {
-                    #request_binding = #request_binding.body(#body_binding.clone());
-                }
+                quote! { request = request.body(body.clone()); }
             } else {
                 quote! {
-                    #request_binding = #request_binding
+                    request = request
                         .header(reqwest::header::CONTENT_TYPE, #content_type)
-                        .body(#body_binding.clone());
+                        .body(body.clone());
                 }
             }
         } else {
-            match media {
-                MediaType::Json => {
-                    quote! { #request_binding = #request_binding.json(#body_binding); }
-                }
+            match body.media {
+                MediaType::Json => quote! { request = request.json(body); },
                 // XML: serialize the typed body to an XML string via the runtime's quick-xml helper
                 // and set it as the body with the XML content-type. `to_xml` yields
                 // `Error<Infallible>`, widened to the operation's error type.
                 MediaType::Xml => quote! {
-                    let #body_binding = support::to_xml(#body_binding)
-                        .map_err(support::Error::widen)?;
-                    #request_binding = #request_binding
+                    let body = support::to_xml(body).map_err(support::Error::widen)?;
+                    request = request
                         .header(reqwest::header::CONTENT_TYPE, "application/xml")
-                        .body(#body_binding);
+                        .body(body);
                 },
                 MediaType::FormUrlEncoded => {
                     // Rendered property by property through the resolved Encoding Object rather
                     // than `RequestBuilder::form`, whose encoder rejects arrays and objects at
                     // runtime and cannot express a per-property content type.
-                    let properties = form_properties_tokens(&encoding);
+                    let properties = form_properties_tokens(&body.encoding);
                     quote! {
                         const FORM_PROPERTIES: &[support::FormProperty] = &[#(#properties),*];
-                        let #body_binding = support::serialize_form_body(
-                            #body_binding,
-                            FORM_PROPERTIES,
-                        )
-                        .map_err(support::Error::request_construction)?;
-                        #request_binding = #request_binding
+                        let body = support::serialize_form_body(body, FORM_PROPERTIES)
+                            .map_err(support::Error::request_construction)?;
+                        request = request
                             .header(
                                 reqwest::header::CONTENT_TYPE,
                                 "application/x-www-form-urlencoded",
                             )
-                            .body(#body_binding);
+                            .body(body);
                     }
                 }
                 MediaType::Text => quote! {
-                    #request_binding = #request_binding
+                    request = request
                         .header(reqwest::header::CONTENT_TYPE, #content_type)
-                        .body(#body_binding.to_string());
+                        .body(body.to_string());
                 },
-                MediaType::OctetStream => {
-                    quote! { #request_binding = #request_binding.body(#body_binding.clone()); }
-                }
-                MediaType::Multipart => {
-                    emit_multipart_body(ty, api, names, request_binding, body_binding, &encoding)
-                }
+                MediaType::OctetStream => quote! { request = request.body(body.clone()); },
+                MediaType::Multipart => emit_multipart_body(ty, api, names, &body.encoding),
                 // Lowering requires multipart/related to be raw bytes, handled before this match.
                 MediaType::MultipartRelated => quote! {},
                 // Streaming media are response-only; a streaming request body is rejected during
                 // lowering (narrowed `E009`), so this arm is unreachable for any emitted operation.
                 MediaType::EventStream | MediaType::Ndjson | MediaType::JsonSequence => quote! {},
             }
-        }
-    } else {
-        quote! {}
-    };
-    let body_send = match optional_body_binding {
-        None => body_send,
-        Some(body_binding) => quote! {
-            if let Some(#body_binding) = #body_binding {
-                #body_send
+        };
+        let body_field = &request.body;
+        let refusal = body.required.then(|| {
+            quote! {
+                else {
+                    return Err(support::Error::request_message(
+                        "the required request body was not set",
+                    ));
+                }
             }
-        },
-    };
+        });
+        quote! {
+            if let Some(body) = self.#body_field {
+                #write
+            } #refusal
+        }
+    });
     let attach_auth = if operation.security.is_empty() {
         quote! {}
     } else {
@@ -726,9 +799,9 @@ pub(crate) fn emit_operation(
             quote! { &[#(#schemes),*][..] }
         });
         quote! {
-            #request_binding = support::attach_auth(
-                &self.core,
-                #request_binding,
+            request = support::attach_auth(
+                core,
+                request,
                 &[#(#alternatives),*],
             )
                 .await
@@ -738,7 +811,7 @@ pub(crate) fn emit_operation(
     let error_shape = operation.responses.error();
     let error_branch = match &error_shape {
         ErrorShape::None => quote! {
-            Err(support::unexpected_status::<#error_ty>(&self.core, response).await)
+            Err(support::unexpected_status::<#error_ty>(core, response).await)
         },
         // A single documented error body: classify against the documented status table into the
         // aliased `E` (or `Error::UnexpectedStatus` for an undocumented status).
@@ -770,7 +843,7 @@ pub(crate) fn emit_operation(
             let classify = if is_bytes_ty(api, *body_ty) {
                 quote! {
                     support::classify_error_bytes(
-                        &self.core,
+                        core,
                         response,
                         &[#(#documented),*],
                     )
@@ -780,7 +853,7 @@ pub(crate) fn emit_operation(
                 match operation.responses.single_error_media() {
                     Some(MediaType::Xml) => quote! {
                         support::classify_error_xml::<#error_ty>(
-                            &self.core,
+                            core,
                             response,
                             &[#(#documented),*],
                         )
@@ -788,7 +861,7 @@ pub(crate) fn emit_operation(
                     },
                     Some(MediaType::Text) => quote! {
                         support::classify_error_text::<#error_ty>(
-                            &self.core,
+                            core,
                             response,
                             &[#(#documented),*],
                         )
@@ -796,7 +869,7 @@ pub(crate) fn emit_operation(
                     },
                     _ => quote! {
                         support::classify_error::<#error_ty>(
-                            &self.core,
+                            core,
                             response,
                             &[#(#documented),*],
                         )
@@ -878,7 +951,7 @@ pub(crate) fn emit_operation(
             quote! {
                 let idempotency_key = support::sent_idempotency_key(&response);
                 let (status, headers, body, truncated) =
-                    match support::read_error_body::<#error_ty>(&self.core, response).await {
+                    match support::read_error_body::<#error_ty>(core, response).await {
                         Ok(parts) => parts,
                         Err(error) => return Err(error),
                     };
@@ -896,16 +969,16 @@ pub(crate) fn emit_operation(
         // A single success body: decode into the aliased `T` through its selected wire codec.
         SuccessShape::Plain(body_ty) => {
             let decode = if is_bytes_ty(api, body_ty) {
-                quote! { support::decode_success_bytes(&self.core, response) }
+                quote! { support::decode_success_bytes(core, response) }
             } else {
                 match operation.responses.single_success_media() {
                     Some(MediaType::Xml) => {
-                        quote! { support::decode_success_xml::<#success_ty>(&self.core, response) }
+                        quote! { support::decode_success_xml::<#success_ty>(core, response) }
                     }
                     Some(MediaType::Text) => {
-                        quote! { support::decode_success_text::<#success_ty>(&self.core, response) }
+                        quote! { support::decode_success_text::<#success_ty>(core, response) }
                     }
-                    _ => quote! { support::decode_success::<#success_ty>(&self.core, response) },
+                    _ => quote! { support::decode_success::<#success_ty>(core, response) },
                 }
             };
             quote! {
@@ -916,11 +989,7 @@ pub(crate) fn emit_operation(
         // (exact before range before default) into the matching variant. A success status matching
         // no documented variant is an unexpected-status error — there is no untyped fallback.
         SuccessShape::Enum(entries) => {
-            let method_ident = names
-                .operations
-                .get(&operation.id)
-                .expect("operation name allocated");
-            let enum_ident = success_enum_ident(method_ident);
+            let enum_ident = response_enum_ident(operation, names);
             let arms = entries.iter().map(|(spec, ty)| {
                 let spec_tokens = runtime_status_spec(*spec);
                 let variant_ident = status_variant_ident(*spec);
@@ -1020,8 +1089,8 @@ pub(crate) fn emit_operation(
                 Ok(support::EventStream::new_reconnectable(
                     response,
                     #framing_tokens,
-                    self.core.clone(),
-                    #reconnect_request_binding,
+                    core.clone(),
+                    reconnect_request,
                 ))
             }
         }
@@ -1029,12 +1098,9 @@ pub(crate) fn emit_operation(
     };
     let reconnect_request_init = stream_framing.map(|_| {
         quote! {
-            let #reconnect_request_binding = #request_binding.try_clone();
+            let reconnect_request = request.try_clone();
         }
     });
-    // The return type is shared with the blocking shim so both surfaces stay identical.
-    let (return_ok_ty, _) = operation_return_ty(operation, names, options);
-
     // An Operation or Path Item Object may override the document's `servers`. The runtime's
     // `*_on` entry points take that override: absolute, it replaces the client's base URL;
     // relative, it is joined onto it. `None` keeps the client's base.
@@ -1045,162 +1111,66 @@ pub(crate) fn emit_operation(
     let build_url = if uses_querystring {
         quote! {
             support::build_url_with_query_string_on(
-                &self.core,
+                core,
                 #server_override,
-                &#path_binding,
-                &#query_binding,
-                #raw_query_binding.as_deref(),
+                &path,
+                &query,
+                raw_query.as_deref(),
             )
         }
     } else {
         quote! {
-            support::build_url_on(&self.core, #server_override, &#path_binding, &#query_binding)
+            support::build_url_on(core, #server_override, &path, &query)
         }
     };
 
     quote! {
-        #docs
-        #(#param_default_docs)*
-        #deprecated
-        #[inline]
-        pub async fn #method_ident(
-            &self,
-            #(#args),*
-        ) -> Result<#return_ok_ty, support::Error<#error_ty>> {
-            #path_destructure
-            #(#const_checks)*
-            let mut #path_binding = #path_init.to_owned();
-            #(#path_replacements)*
-            let mut #query_binding: Vec<String> = Vec::new();
-            #raw_query_init
-            #(#required_query)*
-            #(#optional_query)*
-            #(#required_querystring)*
-            #(#optional_querystring)*
-            let #url_binding = #build_url
-                .map_err(support::Error::widen)?;
-            let mut #request_binding = self.core.http().request(#reqwest_method, #url_binding);
-            #(#required_headers)*
-            #(#optional_headers)*
-            #cookie_init
-            #(#required_cookies)*
-            #(#optional_cookies)*
-            #cookie_attach
-            #body_send
-            #attach_auth
-            let #request_binding = #request_binding
-                .build()
-                .map_err(support::Error::request_construction)?;
-            #reconnect_request_init
-            let response = support::send(&self.core, #request_binding)
-                .await
-                .map_err(support::Error::widen)?;
-            if #is_success {
-                #success_decode
-            } else {
-                #error_branch
-            }
-        }
-    }
-}
-
-/// The typed method arguments and their bare forwarding names for an operation. Shared by
-/// [`emit_operation`] (the async method) and [`emit_blocking_operation`] (its synchronous shim) so
-/// the two signatures are constructed from one source and can never drift. The first vector holds
-/// `name: Type` argument declarations; the second holds just the `name`s, in the same order, for the
-/// shim's `self.inner.<op>(<names>)` forwarding call. Body args are already `&T`, so the forwarding
-/// name (`body`) passes the reference straight through.
-fn operation_args(
-    operation: &Operation,
-    names: &Names,
-    options: &CodegenOptions,
-) -> (Vec<TokenStream>, Vec<TokenStream>) {
-    let bindings = operation_bindings(operation, names);
-    let params_ident = names
-        .params_structs
-        .get(&operation.id)
-        .expect("params name allocated");
-    let mut args = Vec::new();
-    let mut forwards = Vec::new();
-    let path_struct = names.path_structs.get(&operation.id);
-    if let Some(path_struct) = path_struct {
-        // The struct takes the place of the positional path arguments, ahead of any other
-        // required argument, and is bound to the name the URL path is later built in: the
-        // method destructures it before that binding is declared, which then shadows it.
-        let binding = &bindings.path;
-        args.push(quote! { #binding: #path_struct });
-        forwards.push(quote! { #binding });
-    }
-    for param in operation.params.iter().filter(|param| {
-        param.required && !(path_struct.is_some() && param.location == ParamLoc::Path)
-    }) {
-        let ident = param_ident(param, crate::name::IdentRole::Param);
-        let ty = ty_tokens(param.ty, names, options, true);
-        args.push(quote! { #ident: #ty });
-        forwards.push(quote! { #ident });
-    }
-    if let Some(params_binding) = &bindings.params {
-        args.push(quote! { #params_binding: Option<#params_ident> });
-        forwards.push(quote! { #params_binding });
-    }
-    if let Some((ty, required)) = operation.request_body.as_ref().and_then(|body| {
-        body.ty
-            .map(|ty| (ty_tokens(ty, names, options, true), body.required))
-    }) {
-        let body_binding = bindings
-            .body
-            .as_ref()
-            .expect("request body argument allocated");
-        // A body the specification marks `required: false` may legitimately be omitted, so the
-        // caller says so in the type rather than inventing an empty value.
-        if required {
-            args.push(quote! { #body_binding: &#ty });
+        let core = &self.#client_field.core;
+        let mut path = #path_init.to_owned();
+        #(#path_replacements)*
+        let mut query: Vec<String> = Vec::new();
+        #raw_query_init
+        #(#query)*
+        #(#querystring)*
+        let url = #build_url
+            .map_err(support::Error::widen)?;
+        let mut request = core.http().request(#reqwest_method, url);
+        #(#headers)*
+        #cookie_init
+        #(#cookies)*
+        #cookie_attach
+        #body_send
+        #attach_auth
+        let request = request
+            .build()
+            .map_err(support::Error::request_construction)?;
+        #reconnect_request_init
+        let response = support::send(core, request)
+            .await
+            .map_err(support::Error::widen)?;
+        if #is_success {
+            #success_decode
         } else {
-            args.push(quote! { #body_binding: Option<&#ty> });
+            #error_branch
         }
-        forwards.push(quote! { #body_binding });
     }
-    (args, forwards)
 }
 
 /// The `Ok`/`Err` types of an operation's `Result` return: `(return_ok_ty, error_ty)`. A streaming
-/// success yields `EventStream<T>`, every other success `ResponseValue<T>`. Shared with the blocking
-/// shim so the async and sync return types stay identical.
+/// success yields `EventStream<T>`, every other success `ResponseValue<T>`. Shared by the async and
+/// blocking `send` so their return types stay identical.
 fn operation_return_ty(
     operation: &Operation,
     names: &Names,
     options: &CodegenOptions,
 ) -> (TokenStream, TokenStream) {
-    let method_ident = names
-        .operations
-        .get(&operation.id)
-        .expect("operation name allocated");
-    let error_ident = format_ident!("{}Error", to_pascal(method_ident.as_str()));
+    let error_ident = error_type_ident(operation, names);
     let success_ty = success_type(operation, names, options);
     let return_ok_ty = match operation.responses.stream_success() {
         Some(_) => quote! { support::EventStream<#success_ty> },
         None => quote! { support::ResponseValue<#success_ty> },
     };
     (return_ok_ty, quote! { #error_ident })
-}
-
-/// The rustdoc `#[doc = …]` notes carrying required parameters' spec `default`s. Required params are
-/// positional arguments with no attribute slot of their own, so their defaults are documented on the
-/// method. Shared verbatim between the async method and its blocking shim.
-fn param_default_docs_tokens(operation: &Operation, names: &Names) -> Vec<TokenStream> {
-    let path_struct = names.path_structs.contains_key(&operation.id);
-    operation
-        .params
-        .iter()
-        .filter(|param| param.required && !(path_struct && param.location == ParamLoc::Path))
-        .filter_map(|param| {
-            param.default_display.as_ref().map(|default| {
-                let note =
-                    normalize_rustdoc(&format!("Parameter `{}` default: `{default}`.", param.name));
-                quote! { #[doc = #note] }
-            })
-        })
-        .collect()
 }
 
 /// Emit the `BlockingClient`: a synchronous facade, gated on the generated crate's `blocking`
@@ -1219,7 +1189,11 @@ pub(crate) fn emit_blocking_client(
     let methods = api
         .operations
         .iter()
-        .map(|operation| emit_blocking_operation(operation, names, options));
+        .map(|operation| emit_operation(operation, names, options, quote! { BlockingClient }));
+    let sends = api
+        .operations
+        .iter()
+        .map(|operation| emit_blocking_send(operation, names, options));
     let doc = "A synchronous client: owns the async `Client` plus a current-thread tokio runtime \
         and `block_on`s each operation. Enable the crate's `blocking` feature to use it.\n\n\
         Must NOT be constructed or called from inside another async runtime — tokio's `block_on` \
@@ -1298,6 +1272,8 @@ pub(crate) fn emit_blocking_client(
 
                 #(#methods)*
             }
+
+            #(#sends)*
         }
 
         #[allow(unused_imports)]
@@ -1305,36 +1281,36 @@ pub(crate) fn emit_blocking_client(
     }
 }
 
-/// Emit one blocking operation method: the async method's signature minus `async`, whose body drives
-/// the async method to completion on the owned runtime. Same docs, deprecation, argument list, and
-/// return types as the async method (all built from the shared signature helpers).
-fn emit_blocking_operation(
+/// Emit a request builder's blocking `send`: move the request onto the wrapped async client and drive
+/// its `send` to completion on the owned runtime.
+fn emit_blocking_send(
     operation: &Operation,
     names: &Names,
     options: &CodegenOptions,
 ) -> TokenStream {
-    let method_ident = names
-        .operations
-        .get(&operation.id)
-        .expect("operation name allocated");
-    let docs = doc_tokens(&operation.docs);
-    let param_default_docs = param_default_docs_tokens(operation, names);
-    let deprecated = operation.deprecated.then(|| quote! { #[deprecated] });
-    let (args, forwards) = operation_args(operation, names, options);
+    let request = request_builder_names(operation, names);
+    let builder = &request.builder;
+    let client = &request.client;
     let (return_ok_ty, error_ty) = operation_return_ty(operation, names, options);
+    let path = path_fields(operation, names, options);
+    let fields = path
+        .iter()
+        .map(|(ident, _)| *ident)
+        .chain(setter_params(operation, request).map(|(_, ident)| ident))
+        .chain(request_body(operation).map(|_| &request.body));
     quote! {
-        #docs
-        #(#param_default_docs)*
-        #deprecated
-        // A deprecated blocking wrapper intentionally forwards to its deprecated async twin. This
-        // suppresses only that internal call; `#deprecated` still warns consumers of this method.
-        #[allow(deprecated)]
-        #[inline]
-        pub fn #method_ident(
-            &self,
-            #(#args),*
-        ) -> Result<#return_ok_ty, support::Error<#error_ty>> {
-            self.runtime.block_on(self.inner.#method_ident(#(#forwards),*))
+        #[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
+        #[allow(clippy::result_large_err)]
+        impl #builder<'_, BlockingClient> {
+            /// Send the request and wait for its result.
+            #[inline]
+            pub fn send(self) -> Result<#return_ok_ty, support::Error<#error_ty>> {
+                let request = #builder {
+                    #client: &self.#client.inner,
+                    #(#fields: self.#fields,)*
+                };
+                self.#client.runtime.block_on(request.send())
+            }
         }
     }
 }
@@ -1476,6 +1452,7 @@ fn emit_response_headers(
             #[doc = #doc]
             #[allow(dead_code)]
             #[derive(Debug, Clone)]
+            #[non_exhaustive]
             pub struct #ident {
                 #(#fields),*
             }
@@ -1638,7 +1615,7 @@ fn emit_servers(api: &Api, names: &Names) -> TokenStream {
                     .expect("server variable field allocated");
                 proc_macro2::Ident::new(field.as_str(), proc_macro2::Span::call_site())
             }),
-            &["new", "url"],
+            |name| matches!(name, "new" | "url") || TRAIT_METHOD_NAMES.contains(&name),
         );
         let setters =
             server
@@ -1784,8 +1761,6 @@ fn emit_multipart_body(
     ty: Ty,
     api: &Api,
     names: &Names,
-    request_binding: &crate::name::Ident,
-    body_binding: &crate::name::Ident,
     encoding: &crate::ir::BodyEncoding,
 ) -> TokenStream {
     let Some(TypeKind::Struct(object)) = api.types.get(ty.id).map(|def| &def.kind) else {
@@ -1898,9 +1873,9 @@ fn emit_multipart_body(
             // Multipart has no generic JSON-null part representation. Keep its existing behavior
             // of omitting null parts, while accepting the request model's separate presence layer.
             let value = if !field.required && field.ty.nullable {
-                quote! { #body_binding.#field_ident.as_ref().and_then(Option::as_ref) }
+                quote! { body.#field_ident.as_ref().and_then(Option::as_ref) }
             } else {
-                quote! { #body_binding.#field_ident.as_ref() }
+                quote! { body.#field_ident.as_ref() }
             };
             let stmt = add_part(&quote! { value }, &quote! { value });
             quote! {
@@ -1910,61 +1885,15 @@ fn emit_multipart_body(
             }
         } else {
             add_part(
-                &quote! { #body_binding.#field_ident },
-                &quote! { &#body_binding.#field_ident },
+                &quote! { body.#field_ident },
+                &quote! { &body.#field_ident },
             )
         }
     });
     quote! {
         let mut form = reqwest::multipart::Form::new();
         #(#parts)*
-        #request_binding = #request_binding.multipart(form);
-    }
-}
-
-fn operation_bindings<'a>(operation: &Operation, names: &'a Names) -> &'a OperationBindings {
-    names
-        .operation_bindings
-        .get(&operation.id)
-        .expect("operation bindings allocated")
-}
-
-fn param_ident(param: &crate::ir::Parameter, role: crate::name::IdentRole) -> proc_macro2::Ident {
-    escaped_token(&param.name, role)
-}
-
-/// The method-body binding that holds a required parameter's value: the positional argument, or
-/// the local a `…Path` struct field is destructured into.
-fn required_param_binding(
-    operation: &Operation,
-    names: &Names,
-    param: &crate::ir::Parameter,
-) -> TokenStream {
-    let local = (param.location == ParamLoc::Path)
-        .then(|| names.path_struct_fields.get(&operation.id))
-        .flatten()
-        .and_then(|fields| fields.iter().find(|field| field.param == param.name))
-        .map(|field| &field.local);
-    match local {
-        Some(local) => quote! { #local },
-        None => {
-            let ident = param_ident(param, crate::name::IdentRole::Param);
-            quote! { #ident }
-        }
-    }
-}
-
-/// Build the `proc_macro2::Ident` for an escaped name, PRESERVING raw escaping: a keyword like
-/// `type` escapes to `r#type`, which must become a raw identifier token (`Ident::new_raw`) — NOT a
-/// bare `type` (an invalid keyword token that fails to parse). This is the token equivalent of the
-/// name subsystem's `Ident` `ToTokens`; use it wherever an escaped param/field name is turned into
-/// a `proc_macro2::Ident` directly instead of going through a `name::Ident`.
-fn escaped_token(name: &str, role: crate::name::IdentRole) -> proc_macro2::Ident {
-    let escaped = crate::name::escape(name, role);
-    let span = proc_macro2::Span::call_site();
-    match escaped.as_str().strip_prefix("r#") {
-        Some(raw) => proc_macro2::Ident::new_raw(raw, span),
-        None => proc_macro2::Ident::new(escaped.as_str(), span),
+        request = request.multipart(form);
     }
 }
 
@@ -2046,18 +1975,14 @@ fn param_value_tokens(param: &crate::ir::Parameter, value: TokenStream) -> Token
 ///
 /// Fragments arrive at `build_url` already percent-encoded, so the style's delimiters stay
 /// literal and remain distinguishable from the same character inside a value.
-fn query_param_tokens(
-    param: &crate::ir::Parameter,
-    name: &str,
-    value: TokenStream,
-    query_binding: &crate::name::Ident,
-) -> TokenStream {
+fn query_param_tokens(param: &crate::ir::Parameter, value: TokenStream) -> TokenStream {
+    let name = &param.name;
     let encoding = percent_encoding_tokens(param);
     match &param.style {
         crate::ir::ParamStyle::Form | crate::ir::ParamStyle::Cookie => {
             let explode = param.explode;
             quote! {
-                #query_binding.extend(
+                query.extend(
                     support::serialize_form(#name, #value, #explode, #encoding)
                         .map_err(support::Error::request_construction)?,
                 );
@@ -2066,14 +1991,14 @@ fn query_param_tokens(
         crate::ir::ParamStyle::Delimited(delimiter) => {
             let delimiter = delimiter_tokens(*delimiter);
             quote! {
-                #query_binding.extend(
+                query.extend(
                     support::serialize_delimited(#name, #value, #delimiter, #encoding)
                         .map_err(support::Error::request_construction)?,
                 );
             }
         }
         crate::ir::ParamStyle::DeepObject => quote! {
-            #query_binding.extend(
+            query.extend(
                 support::serialize_deep_object(#name, #value, #encoding)
                     .map_err(support::Error::request_construction)?,
             );
@@ -2081,7 +2006,7 @@ fn query_param_tokens(
         crate::ir::ParamStyle::Content(_) => {
             let rendered = param_value_tokens(param, value);
             quote! {
-                #query_binding.push(format!(
+                query.push(format!(
                     "{}={}",
                     support::encode(#name, #encoding),
                     support::encode(&#rendered, #encoding),
@@ -2094,23 +2019,18 @@ fn query_param_tokens(
     }
 }
 
-fn querystring_param_tokens(
-    param: &crate::ir::Parameter,
-    value: TokenStream,
-    query_binding: &crate::name::Ident,
-    raw_query_binding: &crate::name::Ident,
-) -> TokenStream {
+fn querystring_param_tokens(param: &crate::ir::Parameter, value: TokenStream) -> TokenStream {
     match &param.style {
         // A JSON whole-query value is one opaque, fully-encoded token.
         crate::ir::ParamStyle::Content(MediaType::Json) => quote! {
-            #raw_query_binding = Some(support::encode(
+            raw_query = Some(support::encode(
                 &serde_json::to_string(#value)
                     .map_err(support::Error::request_construction)?,
                 support::PercentEncoding::Form,
             ));
         },
         crate::ir::ParamStyle::Content(MediaType::FormUrlEncoded) => quote! {
-            #query_binding.extend(
+            query.extend(
                 support::serialize_form("", #value, true, support::PercentEncoding::Form)
                     .map_err(support::Error::request_construction)?,
             );
@@ -2122,18 +2042,14 @@ fn querystring_param_tokens(
 /// Emit serialization of one cookie parameter into the operation's cookie fragments.
 ///
 /// `serialize_form` already returns `name=value` fragments; the caller joins them with `"; "`.
-fn cookie_param_tokens(
-    param: &crate::ir::Parameter,
-    name: &str,
-    value: TokenStream,
-    cookies_binding: &crate::name::Ident,
-) -> TokenStream {
+fn cookie_param_tokens(param: &crate::ir::Parameter, value: TokenStream) -> TokenStream {
+    let name = &param.name;
     let encoding = percent_encoding_tokens(param);
     match &param.style {
         crate::ir::ParamStyle::Form | crate::ir::ParamStyle::Cookie => {
             let explode = param.explode;
             quote! {
-                #cookies_binding.extend(
+                cookies.extend(
                     support::serialize_form(#name, #value, #explode, #encoding)
                         .map_err(support::Error::request_construction)?,
                 );
@@ -2141,7 +2057,7 @@ fn cookie_param_tokens(
         }
         crate::ir::ParamStyle::Content(_) => {
             let rendered = param_value_tokens(param, value);
-            quote! { #cookies_binding.push(format!("{}={}", #name, #rendered)); }
+            quote! { cookies.push(format!("{}={}", #name, #rendered)); }
         }
         crate::ir::ParamStyle::Simple
         | crate::ir::ParamStyle::Matrix
@@ -2294,11 +2210,12 @@ fn client_doc_tokens(api: &Api) -> TokenStream {
     quote! { #[doc = #text] }
 }
 
-/// Methods of the traits every generated builder struct implements: its derives (`Debug`, `Clone`,
-/// `Default`, `Serialize`) and the blanket impls of `From`/`Into`, `TryFrom`/`TryInto`, `ToOwned`,
-/// `Borrow`/`BorrowMut` and `Any`. An inherent setter with one of these names shadows the trait
-/// method, so `…Params::default()` or `params.clone()` would resolve to the one-argument setter and
-/// fail to compile.
+/// Methods of the traits a server builder implements: its derives (`Debug`, `Clone`, `Default`) and
+/// the blanket impls of `From`/`Into`, `TryFrom`/`TryInto`, `ToOwned`, `Borrow`/`BorrowMut` and
+/// `Any`. An inherent setter with one of these names shadows the trait method, so
+/// `Server::default()` or `server.clone()` would resolve to the one-argument setter and fail to
+/// compile. A request builder implements neither `Clone` nor `Default`, so its setters keep the
+/// document's name, and a model builder keeps only those two apart (see [`emit_model_builder`]).
 const TRAIT_METHOD_NAMES: &[&str] = &[
     "borrow",
     "borrow_mut",
@@ -2309,7 +2226,6 @@ const TRAIT_METHOD_NAMES: &[&str] = &[
     "fmt",
     "from",
     "into",
-    "serialize",
     "to_owned",
     "try_from",
     "try_into",
@@ -2317,11 +2233,11 @@ const TRAIT_METHOD_NAMES: &[&str] = &[
 ];
 
 /// The setter method names for a builder's fields, in field order. A setter is named after its
-/// field, except that a name in [`TRAIT_METHOD_NAMES`] or `reserved` (the builder's other inherent
-/// methods) gets a trailing underscore (`default` → `default_`), repeated until it is unique.
+/// field, except that a `reserved` name gets a trailing underscore (`default` → `default_`),
+/// repeated until it is unique.
 fn setter_idents(
     fields: impl Iterator<Item = proc_macro2::Ident>,
-    reserved: &[&str],
+    reserved: impl Fn(&str) -> bool,
 ) -> Vec<proc_macro2::Ident> {
     let fields: Vec<proc_macro2::Ident> = fields.collect();
     let mut taken: std::collections::HashSet<String> =
@@ -2330,9 +2246,7 @@ fn setter_idents(
         .into_iter()
         .map(|field| {
             let spelling = field.to_string();
-            if !TRAIT_METHOD_NAMES.contains(&spelling.as_str())
-                && !reserved.contains(&spelling.as_str())
-            {
+            if !reserved(&spelling) {
                 return field;
             }
             let mut renamed = format!("{spelling}_");
@@ -2361,30 +2275,27 @@ fn emit_path_struct(
         "The path parameters of `{}`, by name.",
         method.as_str()
     ));
-    let fields = names.path_struct_fields[&operation.id].iter().map(|field| {
-        let param = operation
-            .params
-            .iter()
-            .find(|param| param.location == ParamLoc::Path && param.name == field.param)
-            .expect("a path struct field carries a path parameter");
-        let field = &field.field;
-        let ty = ty_tokens(param.ty, names, options, true);
-        let mut notes = vec![format!("The `{}` path parameter.", param.name)];
-        if param.deprecated {
-            notes.push("Deprecated per the spec.".to_owned());
-        }
-        if let Some(default) = &param.default_display {
-            notes.push(format!("Default: `{default}`."));
-        }
-        let notes = notes
-            .iter()
-            .map(|note| normalize_rustdoc(note))
-            .map(|note| quote! { #[doc = #note] });
-        quote! {
-            #(#notes)*
-            pub #field: #ty,
-        }
-    });
+    let request = request_builder_names(operation, names);
+    let fields = path_params(operation, request)
+        .into_iter()
+        .map(|(param, field)| {
+            let ty = ty_tokens(param.ty, names, options, true);
+            let mut notes = vec![format!("The `{}` path parameter.", param.name)];
+            if param.deprecated {
+                notes.push("Deprecated per the spec.".to_owned());
+            }
+            if let Some(default) = &param.default_display {
+                notes.push(format!("Default: `{default}`."));
+            }
+            let notes = notes
+                .iter()
+                .map(|note| normalize_rustdoc(note))
+                .map(|note| quote! { #[doc = #note] });
+            quote! {
+                #(#notes)*
+                pub #field: #ty,
+            }
+        });
     Some(quote! {
         #[doc = #doc]
         #[derive(Debug, Clone)]
@@ -2392,102 +2303,6 @@ fn emit_path_struct(
             #(#fields)*
         }
     })
-}
-
-/// Emit an operation's optional-parameters `…Params` struct (deriving `Default`, public fields)
-/// plus an `impl` of fluent `#[must_use]` consuming setters — one per optional param, named after
-/// its field (see [`setter_idents`] for the trait-method exception) — so callers can write
-/// `…Params::default().foo(x).bar(y)` instead of a struct literal.
-pub(crate) fn emit_params_struct(
-    operation: &Operation,
-    names: &Names,
-    options: &CodegenOptions,
-) -> TokenStream {
-    let ident = names
-        .params_structs
-        .get(&operation.id)
-        .expect("params name allocated");
-    let optional: Vec<&crate::ir::Parameter> = operation
-        .params
-        .iter()
-        .filter(|param| !param.required)
-        .collect();
-    // The setter method reuses the field ident (same escaping/keyword handling), except where
-    // that spelling would shadow a trait method (see `setter_idents`).
-    let field_ident =
-        |param: &crate::ir::Parameter| escaped_token(&param.name, crate::name::IdentRole::Field);
-    let setter_names = setter_idents(optional.iter().map(|param| field_ident(param)), &[]);
-    let fields = optional.iter().map(|param| {
-        let ident = field_ident(param);
-        let wire = &param.name;
-        // Every struct param is optional, so the field is always an `Option`. `ty_tokens`
-        // already wraps a nullable param (`"null"` in its type array) in `Option`, so only wrap
-        // again when it did not — otherwise a nullable optional param becomes `Option<Option<T>>`
-        // and the query/header `value.to_string()` serialization would not compile
-        // (`Option<T>: !Display`). Absent and `null` both collapse to `None`.
-        let ty = if param.ty.nullable {
-            ty_tokens(param.ty, names, options, true)
-        } else {
-            let inner = ty_tokens(param.ty, names, options, true);
-            quote! { Option<#inner> }
-        };
-        let mut notes: Vec<String> = Vec::new();
-        if param.deprecated {
-            notes.push("Deprecated per the spec.".to_owned());
-        }
-        if let Some(default) = &param.default_display {
-            notes.push(format!("Default: `{default}`."));
-        }
-        let notes = notes
-            .iter()
-            .map(|note| normalize_rustdoc(note))
-            .map(|note| quote! { #[doc = #note] });
-        quote! {
-            #(#notes)*
-            #[serde(rename = #wire, skip_serializing_if = "Option::is_none")]
-            pub #ident: #ty,
-        }
-    });
-    // Fluent consuming setters, one per optional param, in field order. Each takes the field's
-    // inner `T` by value (never the `Option` wrapper) and stores `Some(T)`: a nullable optional
-    // param's field is `Option<T>` for the same reason an ordinary optional param's is, so both
-    // accept `T`. `T`-by-value (not `impl Into<T>`) keeps inference/coherence trivial for every
-    // generated field type.
-    let setters = optional.iter().zip(&setter_names).map(|(param, setter)| {
-        let ident = field_ident(param);
-        let inner = ty_tokens(
-            Ty {
-                nullable: false,
-                ..param.ty
-            },
-            names,
-            options,
-            true,
-        );
-        let doc = format!("Set the `{}` parameter.", param.name);
-        quote! {
-            #[doc = #doc]
-            #[must_use]
-            pub fn #setter(mut self, value: #inner) -> Self {
-                self.#ident = Some(value);
-                self
-            }
-        }
-    });
-    quote! {
-        #[allow(dead_code)]
-        #[derive(Debug, Clone, Default, serde::Serialize)]
-        pub struct #ident {
-            #(#fields)*
-        }
-
-        // Setters named after fields can trip `wrong_self_convention` when a param is named
-        // `is_*`/`to_*`/etc.; a consuming builder setter is the intended shape, so allow it here.
-        #[allow(dead_code, clippy::wrong_self_convention)]
-        impl #ident {
-            #(#setters)*
-        }
-    }
 }
 
 /// Emit an operation's multi-status success response enum, one variant per documented success
@@ -2501,17 +2316,14 @@ pub(crate) fn emit_response_enum(
 ) -> TokenStream {
     match operation.responses.success() {
         SuccessShape::Enum(entries) => {
-            let method_ident = names
-                .operations
-                .get(&operation.id)
-                .expect("operation name allocated");
-            let ident = success_enum_ident(method_ident);
+            let ident = response_enum_ident(operation, names);
             let variants = entries
                 .iter()
                 .map(|(spec, ty)| response_variant_def(*spec, *ty, names, options));
             quote! {
                 #[allow(dead_code)]
                 #[derive(Debug, Clone)]
+                #[non_exhaustive]
                 pub enum #ident {
                     #(#variants)*
                 }
@@ -2546,11 +2358,7 @@ pub(crate) fn emit_error_enum(
     names: &Names,
     options: &CodegenOptions,
 ) -> TokenStream {
-    let method_ident = names
-        .operations
-        .get(&operation.id)
-        .expect("operation name allocated");
-    let error_ident = format_ident!("{}Error", to_pascal(method_ident.as_str()));
+    let error_ident = error_type_ident(operation, names);
     match operation.responses.error() {
         // Several documented error statuses, or a bodyless one → an enum, one variant per status. The
         // variant is chosen by HTTP status at classification time, so it derives no whole-enum
@@ -2562,6 +2370,7 @@ pub(crate) fn emit_error_enum(
             quote! {
                 #[allow(dead_code)]
                 #[derive(Debug, Clone)]
+                #[non_exhaustive]
                 pub enum #error_ident {
                     #(#variants)*
                 }
@@ -2663,7 +2472,7 @@ pub(crate) fn emit_support(uses_xml: bool, uses_streams: bool, uses_time: bool) 
             pub use auth::{AuthError, AuthKind, AuthScheme, Credential, ExposeSecret, SecretString, TokenFuture, TokenProvider};
             pub use client::{ClientConfig, ClientCore};
             pub use dispatch::{attach_auth, build_url, build_url_on, build_url_with_query_string, build_url_with_query_string_on, classify_error, classify_error_bytes, classify_error_text, decode_success, decode_success_bytes, decode_success_text, decode_text_body, read_error_body, read_success_body, send, sent_idempotency_key, unexpected_status, StatusSpec};
-            pub use error::{Error, ProtocolError, RedirectError, RequestError, TimeoutError, TimeoutKind, TransportError};
+            pub use error::{BuildError, Error, ProtocolError, RedirectError, RequestError, TimeoutError, TimeoutKind, TransportError};
             pub use middleware::{Middleware, MiddlewareBackend, Next};
             pub use header::{parse_header, require_header, HeaderError, HeaderShape};
             pub use json::{check_known_members, deserialize_normalized, integral, is_strict, retained_members, strictly};
@@ -2681,14 +2490,171 @@ pub(crate) fn emit_support(uses_xml: bool, uses_streams: bool, uses_time: bool) 
     }
 }
 
+/// The name of a model's builder, unique in the `builders` module because model names are unique in
+/// theirs.
+fn model_builder_ident(model: &crate::name::Ident) -> proc_macro2::Ident {
+    format_ident!("{}Builder", model.as_str())
+}
+
+/// Emit the `builders` module: a builder for every model a request is made of.
+///
+/// The models are `#[non_exhaustive]`, so a builder is the only way another crate makes one. It has
+/// one setter per field and a `build` that names the first required field left unset. An optional
+/// field added later is one more setter, and a field that stops being required keeps its setter,
+/// so neither changes a caller. They live outside `types` so that module stays the document's own.
+fn emit_model_builders(
+    sent: &BTreeSet<TypeId>,
+    api: &Api,
+    names: &Names,
+    options: &CodegenOptions,
+) -> Option<TokenStream> {
+    let builders: Vec<TokenStream> = api
+        .types
+        .iter()
+        .filter(|(id, _)| sent.contains(id))
+        .filter_map(|(id, def)| {
+            let model = names.types.get(&id)?;
+            match &def.kind {
+                TypeKind::Struct(object) => {
+                    Some(emit_model_builder(id, model, object, names, options))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let datetime_import = (options.feature_time && api.uses_time()).then(|| {
+        quote! { use super::{Date, DateTime}; }
+    });
+    (!builders.is_empty()).then(|| {
+        quote! {
+            /// Builders for the models in `types` that requests are made of.
+            #[forbid(unsafe_code)]
+            #[allow(dead_code, deprecated, unused_imports, clippy::should_implement_trait, clippy::wrong_self_convention)]
+            pub mod builders {
+                use super::{support, types};
+                use std::collections::BTreeMap;
+                #datetime_import
+
+                #(#builders)*
+            }
+        }
+    })
+}
+
+fn emit_model_builder(
+    id: TypeId,
+    model: &crate::name::Ident,
+    object: &crate::ir::Struct,
+    names: &Names,
+    options: &CodegenOptions,
+) -> TokenStream {
+    let builder = model_builder_ident(model);
+    let mut slots = Vec::new();
+    let mut setters = Vec::new();
+    let mut inits = Vec::new();
+    for field in &object.fields {
+        let ident = names
+            .fields
+            .get(&(id, field.name.wire.clone()))
+            .expect("field name allocated");
+        let wire = &field.name.wire;
+        // A required constant has one legal value, so it is filled in rather than asked for.
+        if let Some(constant) = names.consts.get(&field.ty.id) {
+            if field.required && !field.ty.nullable {
+                inits.push(quote! { #ident: #constant.to_owned() });
+                continue;
+            }
+        }
+        let ty = ty_tokens(field.ty, names, options, true);
+        let (value_ty, value) = setter_value(field.ty, names, options);
+        slots.push(quote! { #ident: Option<#ty> });
+        inits.push(if field.required {
+            quote! { #ident: self.#ident.ok_or(support::BuildError::missing_field(#wire))? }
+        } else {
+            quote! { #ident: self.#ident }
+        });
+        let required = if field.required { "required " } else { "" };
+        setters.push((
+            ident.token(),
+            format!("Set the {required}`{wire}` field."),
+            value_ty,
+            quote! { self.#ident = Some(#value); },
+        ));
+    }
+    if let Some(ident) = names.struct_overflow.get(&id) {
+        let item = match &object.additional {
+            AdditionalProps::Typed(item) => ty_tokens(**item, names, options, true),
+            _ => quote! { serde_json::Value },
+        };
+        let ty = quote! { BTreeMap<String, #item> };
+        slots.push(quote! { #ident: #ty });
+        inits.push(quote! { #ident: self.#ident });
+        setters.push((
+            ident.token(),
+            "Set the members the schema does not declare.".to_owned(),
+            ty,
+            quote! { self.#ident = value; },
+        ));
+    }
+    // The builder derives `Clone` and `Default`, whose methods a setter would hide.
+    let setter_names = setter_idents(setters.iter().map(|(ident, ..)| ident.clone()), |name| {
+        matches!(name, "build" | "clone" | "default")
+    });
+    let setters = setters
+        .iter()
+        .zip(setter_names)
+        .map(|((_, doc, ty, store), setter)| {
+            let doc = normalize_rustdoc(doc);
+            quote! {
+                #[doc = #doc]
+                #[inline]
+                pub fn #setter(mut self, value: #ty) -> Self {
+                    #store
+                    self
+                }
+            }
+        });
+    let doc = format!("Builds a [`types::{}`].", model.as_str());
+    quote! {
+        #[doc = #doc]
+        #[derive(Debug, Clone, Default)]
+        #[must_use = "a model is made only when `build` is called"]
+        pub struct #builder {
+            #(#slots,)*
+        }
+
+        impl #builder {
+            #(#setters)*
+
+            /// Make the model. An unset required field is an error naming it.
+            #[inline]
+            pub fn build(self) -> Result<types::#model, support::BuildError> {
+                Ok(types::#model {
+                    #(#inits,)*
+                })
+            }
+        }
+    }
+}
+
+/// Which side of a call carries a type.
+#[derive(Clone, Copy)]
+struct TypeUse {
+    /// A request body carries it (see [`request_model_types`]).
+    request_model: bool,
+    /// A request body or a parameter carries it, so a caller builds it.
+    sent: bool,
+    /// A response body or header carries it, so a caller reads it.
+    received: bool,
+}
+
 fn emit_type_def(
     id: crate::ir::TypeId,
     def: &TypeDef,
     api: &Api,
     names: &Names,
     options: &CodegenOptions,
-    request_model: bool,
-    open_enum: bool,
+    usage: TypeUse,
 ) -> TokenStream {
     let ident = names.types.get(&id).expect("type name allocated");
     let docs = doc_tokens(&def.docs);
@@ -2734,7 +2700,7 @@ fn emit_type_def(
             let fields = object
                 .fields
                 .iter()
-                .map(|field| emit_field(id, field, api, names, options, request_model));
+                .map(|field| emit_field(id, field, api, names, options, usage.request_model));
 
             let additional = match &object.additional {
                 AdditionalProps::Typed(item) => {
@@ -2750,32 +2716,43 @@ fn emit_type_def(
                         });
                     quote! { #[serde(flatten, #normalized)] pub #overflow: BTreeMap<String, #ty>, }
                 }
-                // An open object keeps the members it does not declare, so they round-trip. The
-                // XML codec cannot write a flattened map, so an XML body keeps its declared shape.
-                AdditionalProps::Allow if xml_types(api).contains(&id) => quote! {},
-                AdditionalProps::Allow => {
-                    let overflow = names
-                        .struct_overflow
-                        .get(&id)
-                        .expect("overflow field name allocated");
-                    quote! {
+                // An open object keeps the members it does not declare, so they round-trip. An XML
+                // body keeps its declared shape and has no name for them.
+                AdditionalProps::Allow => match names.struct_overflow.get(&id) {
+                    Some(overflow) => quote! {
                         /// Members the schema does not declare, kept as received.
                         #[serde(flatten)]
                         pub #overflow: BTreeMap<String, serde_json::Value>,
-                    }
-                }
+                    },
+                    None => quote! {},
+                },
                 AdditionalProps::Deny => quote! {},
             };
+            let constructor = usage.sent.then(|| {
+                let builder = model_builder_ident(ident);
+                quote! {
+                    impl #ident {
+                        /// Start building one: set its fields, then call `build`.
+                        pub fn builder() -> super::builders::#builder {
+                            std::default::Default::default()
+                        }
+                    }
+                }
+            });
+            // `non_exhaustive`: a compatible change to the document may add a field, which would
+            // otherwise break every struct literal and exhaustive pattern.
             quote! {
                 #docs
                 #deprecated
                 #[derive(Debug, Clone, Serialize, Deserialize)]
                 #remote
+                #[non_exhaustive]
                 pub struct #ident {
                     #(#fields)*
                     #additional
                 }
                 #closed
+                #constructor
             }
         }
         TypeKind::Enum(enumeration) if enumeration.repr == ScalarRepr::String => {
@@ -2797,8 +2774,10 @@ fn emit_type_def(
             let display_arms = values.iter().map(|(value, variant_ident)| {
                 quote! { #ident::#variant_ident => #value, }
             });
-            // A one-value enum is a constant: it stays exactly that value, as constant fields do.
-            if !open_enum || values.len() == 1 {
+            // The enums only requests use stay closed: a client sends only the values the contract
+            // lists. Every other one is open, so a value the server adds later still decodes, but
+            // for a one-value enum, which is a constant and stays exactly that value.
+            if (usage.sent && !usage.received) || values.len() == 1 {
                 let variants = values.iter().map(|(value, variant_ident)| {
                     quote! { #[serde(rename = #value)] #variant_ident, }
                 });
@@ -3097,6 +3076,7 @@ fn emit_type_def(
                         #docs
                         #deprecated
                         #[derive(Debug, Clone)]
+                        #[non_exhaustive]
                         pub enum #ident {
                             #(#variant_defs)*
                         }
@@ -3191,6 +3171,7 @@ fn emit_type_def(
                         #docs
                         #deprecated
                         #[derive(Debug, Clone)]
+                        #[non_exhaustive]
                         pub enum #ident {
                             #(#variant_defs)*
                         }
@@ -3404,6 +3385,7 @@ fn emit_type_def(
                         #docs
                         #deprecated
                         #[derive(Debug, Clone)]
+                        #[non_exhaustive]
                         pub enum #ident {
                             #(#variant_defs)*
                         }
@@ -3854,50 +3836,6 @@ fn unknown_variant_ident<'a>(taken: impl Iterator<Item = &'a str>) -> proc_macro
     format_ident!("{}", name)
 }
 
-/// The types an XML request or response body reaches.
-fn xml_types(api: &Api) -> std::collections::HashSet<TypeId> {
-    let mut stack: Vec<TypeId> = Vec::new();
-    for operation in &api.operations {
-        if let Some(body) = operation.request_body.as_ref() {
-            if body.media == MediaType::Xml {
-                stack.extend(body.ty.map(|ty| ty.id));
-            }
-        }
-        for response in operation
-            .responses
-            .by_status
-            .iter()
-            .map(|(_, response)| response)
-            .chain(operation.responses.default.as_ref())
-        {
-            if response.media == Some(MediaType::Xml) {
-                stack.extend(response.body.map(|ty| ty.id));
-            }
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        match api.types.get(id).map(|def| &def.kind) {
-            Some(TypeKind::Struct(object)) => {
-                stack.extend(object.fields.iter().map(|field| field.ty.id));
-                if let AdditionalProps::Typed(ty) = &object.additional {
-                    stack.push(ty.id);
-                }
-            }
-            Some(TypeKind::Array(ty)) => stack.push(ty.id),
-            Some(TypeKind::Tuple(items)) => stack.extend(items.iter().map(|ty| ty.id)),
-            Some(TypeKind::Union(union)) => {
-                stack.extend(union.variants.iter().map(|variant| variant.ty.id));
-            }
-            _ => {}
-        }
-    }
-    seen
-}
-
 /// The deserializer that normalizes a field's JSON before decoding it, named by its content so equal
 /// helpers (and the models that use them) share one item.
 pub(crate) fn emit_field_helper(
@@ -4201,20 +4139,10 @@ fn success_type(operation: &Operation, names: &Names, options: &CodegenOptions) 
         SuccessShape::Unit => quote! { () },
         SuccessShape::Plain(ty) => ty_tokens(ty, names, options, true),
         SuccessShape::Enum(_) => {
-            let method_ident = names
-                .operations
-                .get(&operation.id)
-                .expect("operation name allocated");
-            let ident = success_enum_ident(method_ident);
+            let ident = response_enum_ident(operation, names);
             quote! { #ident }
         }
     }
-}
-
-/// The type name of an operation's multi-status success response enum, derived from the method name
-/// (mirroring how the error enum is named `{Method}Error`).
-fn success_enum_ident(method_ident: &crate::name::Ident) -> proc_macro2::Ident {
-    format_ident!("{}Response", to_pascal(method_ident.as_str()))
 }
 
 /// The `PascalCase` variant identifier for a documented status selector: `Status200` for an exact
@@ -4290,8 +4218,4 @@ fn reqwest_method(method: &crate::ir::Method) -> TokenStream {
             }
         }
     }
-}
-
-fn to_pascal(value: &str) -> String {
-    crate::name::to_pascal_case(value.trim_start_matches("r#"))
 }

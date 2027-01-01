@@ -16,6 +16,15 @@ impl Ident {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The identifier as a token, keeping a raw escape (`r#type`) raw.
+    pub(crate) fn token(&self) -> proc_macro2::Ident {
+        let span = proc_macro2::Span::call_site();
+        match self.0.strip_prefix("r#") {
+            Some(raw) => proc_macro2::Ident::new_raw(raw, span),
+            None => proc_macro2::Ident::new(&self.0, span),
+        }
+    }
 }
 
 impl std::fmt::Display for Ident {
@@ -26,11 +35,6 @@ impl std::fmt::Display for Ident {
 
 impl ToTokens for Ident {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        let ident = if let Some(raw) = self.0.strip_prefix("r#") {
-            proc_macro2::Ident::new_raw(raw, proc_macro2::Span::call_site())
-        } else {
-            proc_macro2::Ident::new(&self.0, proc_macro2::Span::call_site())
-        };
-        ident.to_tokens(tokens);
+        self.token().to_tokens(tokens);
     }
 }

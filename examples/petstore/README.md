@@ -14,9 +14,9 @@ What it exercises:
 - **Generation** — the whole spargen pipeline (`source` → `oas31` → `ir`/`name` → `codegen` →
   `emit`) runs from `build.rs`; `spargen` is a build-dependency only and never appears in the
   runtime dependency tree.
-- **Typed surface** — models (`Pet`, `NewPet`, a `Status` enum), one method per operation,
-  positional required parameters, an optional-`Params` struct, `ResponseValue<T>` with status
-  and headers.
+- **Typed surface** — models (`Pet`, `NewPet`, a `Status` enum) and their builders, one method per
+  operation returning a request with a setter per parameter and for the body, `ResponseValue<T>`
+  with status and headers, and a required value left unset refused by name before anything is sent.
 - **Wire behavior** — path/query/header parameters, a `deepObject` filter that travels as
   `filter[name]=…` pairs, a JSON request body, a multipart body whose parts carry the
   `Content-Type` the Encoding Object declares, and a `204` unit response. The mock server asserts

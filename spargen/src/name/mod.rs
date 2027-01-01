@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::diag::{Code, Diagnostic, Diagnostics, JsonPointer, Provenance};
 use crate::ir::{
-    AdditionalProps, Api, OperationId, ParamLoc, ScalarRepr, ScalarValue, TypeId, TypeKind,
+    AdditionalProps, Api, OperationId, ParamLoc, ScalarRepr, ScalarValue, SuccessShape, TypeId,
+    TypeKind,
 };
 
 pub use casing::{to_pascal_case, to_snake_case};
@@ -25,25 +26,23 @@ pub use keyword::{escape, IdentRole};
 pub use scope::{Collision, Scope};
 pub use synth::synth_operation_id;
 
-/// The identifiers allocated for a whole [`Api`]: one per operation, params struct, type, field,
+/// The identifiers allocated for a whole [`Api`]: one per operation, request builder, type, field,
 /// and variant. Codegen looks names up here rather than deriving them, so naming stays in one
 /// place and stays deterministic.
 #[derive(Debug, Default)]
 pub struct Names {
     /// Method name per operation.
     pub operations: HashMap<OperationId, Ident>,
-    /// Optional-parameters `…Params` struct name per operation.
-    pub params_structs: HashMap<OperationId, Ident>,
+    /// The names inside each operation's request builder.
+    pub request_builders: HashMap<OperationId, RequestBuilderNames>,
+    /// The `…Error` type of each operation.
+    pub error_types: HashMap<OperationId, Ident>,
+    /// The `…Response` enum of each operation that documents several success statuses.
+    pub response_enums: HashMap<OperationId, Ident>,
     /// Path-parameters `…Path` struct name per operation that takes its path parameters by name
     /// ([`NameOptions::named_path_params`] and two or more path parameters). An operation absent
     /// here takes its path parameters positionally.
     pub path_structs: HashMap<OperationId, Ident>,
-    /// The fields of each `…Path` struct, in URL template order.
-    pub path_struct_fields: HashMap<OperationId, Vec<PathStructField>>,
-    /// Generator-owned signature and request-building bindings per operation. Required OpenAPI
-    /// parameters reserve their natural Rust spellings first, so these identifiers can never
-    /// shadow caller-provided values.
-    pub operation_bindings: HashMap<OperationId, OperationBindings>,
     /// Type name per named type. A type absent here is an [`inline`](Self::inline) type, or a
     /// lowering by-product nothing in the generated API reaches (which is not emitted).
     pub types: HashMap<TypeId, Ident>,
@@ -62,8 +61,8 @@ pub struct Names {
     pub const_checkers: HashMap<String, Ident>,
     /// Field name per `(type, wire property name)`.
     pub fields: HashMap<(TypeId, String), Ident>,
-    /// The synthetic `#[serde(flatten)]` overflow-map field ident per struct that has a typed
-    /// `additionalProperties`/`patternProperties` map. Allocated in the struct's field scope
+    /// The synthetic `#[serde(flatten)]` overflow-map field ident per struct that keeps members it
+    /// does not declare. Allocated in the struct's field scope
     /// (reserved after the declared fields) so it can never collide with a declared property named
     /// `additional`.
     pub struct_overflow: HashMap<TypeId, Ident>,
@@ -83,41 +82,30 @@ pub struct Names {
     pub response_header_fields: HashMap<(OperationId, String, String), Ident>,
 }
 
-/// Generator-owned bindings emitted inside one operation method.
+/// The names one operation's request builder uses: its type, and a private field for the client,
+/// each parameter and the body.
 #[derive(Debug)]
-pub struct OperationBindings {
-    /// The optional-parameters struct argument, when one is emitted.
-    pub params: Option<Ident>,
-    /// The request-body argument, when one is emitted.
-    pub body: Option<Ident>,
-    /// Mutable path assembled before URL construction.
+pub struct RequestBuilderNames {
+    /// The `…Builder` type.
+    pub builder: Ident,
+    /// One name per parameter, in the order of [`Operation::params`](crate::ir::Operation::params).
+    ///
+    /// For a query, header or cookie parameter it names the private field and, unless the setter
+    /// has to avoid a reserved method name, the public setter. For a path parameter it is the
+    /// public field of the `…Path` struct when the operation has one, and otherwise the method
+    /// argument and the private field that keeps it.
+    pub params: Vec<Ident>,
+    /// The private field holding the client.
+    pub client: Ident,
+    /// The private field, and the method argument, holding the `…Path` struct.
     pub path: Ident,
-    /// Mutable query-pair collection.
-    pub query: Ident,
-    /// Serialized whole-query value for an `in: querystring` parameter.
-    pub raw_query: Ident,
-    /// Fully constructed request URL.
-    pub url: Ident,
-    /// Mutable request builder, then the built request.
-    pub request: Ident,
-    /// Clone of a streaming request retained for opt-in SSE reconnects.
-    pub reconnect_request: Ident,
-    /// Mutable cookie-fragment collection.
-    pub cookies: Ident,
+    /// The private field holding the request body.
+    pub body: Ident,
 }
 
-/// One field of an operation's `…Path` struct.
-#[derive(Debug, Clone)]
-pub struct PathStructField {
-    /// The wire name of the path parameter the field carries.
-    pub param: String,
-    /// The public field name, unique within the struct.
-    pub field: Ident,
-    /// The method-body binding the field is destructured into. It is allocated with the
-    /// operation's other bindings, so it never shadows a positional argument (a required query
-    /// parameter of the same spelling, for example) or a generator-owned binding.
-    pub local: Ident,
-}
+/// The runtime's error types, which the client module exports beside the `…Error` type of each
+/// operation.
+const RUNTIME_ERRORS: [&str; 4] = ["AuthError", "BuildError", "StreamError", "TransportError"];
 
 /// Options that change how identifiers are allocated.
 #[derive(Debug, Clone, Copy, Default)]
@@ -483,109 +471,109 @@ pub fn allocate(api: &Api, options: &NameOptions, diags: &mut Diagnostics) -> Na
     }
 
     let mut operation_scope = Scope::strict(strict);
-    let mut params_scope = Scope::strict(strict);
+    // The types of an operation end differently by kind, so two kinds can never claim one name.
+    let mut builder_scope = Scope::strict(strict);
+    let mut path_struct_scope = Scope::strict(strict);
+    let mut error_scope = Scope::strict(strict);
+    for name in RUNTIME_ERRORS {
+        error_scope.reserve(name);
+    }
+    let mut response_scope = Scope::strict(strict);
     for operation in &api.operations {
-        names.operations.insert(
+        let pointer = &operation.provenance.pointer;
+        let method = operation_scope.alloc(&operation.id.0, IdentRole::Method, pointer);
+        let stem = to_pascal_case(method.as_str().trim_start_matches("r#"));
+        names.error_types.insert(
             operation.id.clone(),
-            operation_scope.alloc(
-                &operation.id.0,
-                IdentRole::Method,
-                &operation.provenance.pointer,
-            ),
+            error_scope.alloc(&format!("{stem}Error"), IdentRole::Type, pointer),
         );
-        names.params_structs.insert(
-            operation.id.clone(),
-            params_scope.alloc(
-                &format!("{} params", operation.id.0),
-                IdentRole::Type,
-                &operation.provenance.pointer,
-            ),
+        if matches!(operation.responses.success(), SuccessShape::Enum(_)) {
+            names.response_enums.insert(
+                operation.id.clone(),
+                response_scope.alloc(&format!("{stem}Response"), IdentRole::Type, pointer),
+            );
+        }
+        names.operations.insert(operation.id.clone(), method);
+        let builder = builder_scope.alloc(
+            &format!("{} builder", operation.id.0),
+            IdentRole::Type,
+            pointer,
         );
 
-        // Required parameters are fixed by the generated public surface. Reserve their natural
-        // spellings, then allocate every generator-owned binding in the same lexical scope so the
-        // implementation yields on collision without renaming ordinary arguments. These bindings
-        // are local to the method body, not public names, so this scope is never strict.
-        let mut binding_scope = Scope::default();
+        // The query, header and cookie parameters name public setters, so they are allocated first
+        // and strictly. Two of them may share a wire name (a query parameter and a header), so the
+        // location is part of the position that tells them apart.
+        let mut scope = Scope::strict(strict);
+        let parameters = pointer.push("parameters");
+        let setters: Vec<Option<Ident>> = operation
+            .params
+            .iter()
+            .map(|parameter| {
+                (parameter.location != ParamLoc::Path).then(|| {
+                    let position = parameters
+                        .push(parameter.location.as_str())
+                        .push(&parameter.name);
+                    scope.alloc(&parameter.name, IdentRole::Field, &position)
+                })
+            })
+            .collect();
+        log.drain("request setter", &mut scope);
+
+        // A `…Path` struct's fields are public and have a scope of their own. A positional path
+        // argument, like the remaining names, is private to the builder, so it yields to a setter
+        // and is never reported. Both are named in URL template order, so reordering the
+        // `parameters` list, which OpenAPI gives no meaning, never renames a field.
         let path_params = operation.path_params_in_template_order();
         let named_path = options.named_path_params && path_params.len() >= 2;
-        for parameter in operation.params.iter().filter(|parameter| {
-            parameter.required && !(named_path && parameter.location == ParamLoc::Path)
-        }) {
-            binding_scope.reserve(&parameter.name, IdentRole::Param);
-        }
-        let pointer = &operation.provenance.pointer;
-        if named_path {
-            // A `…Path` field is public, so its scope is strict. Its local is allocated after the
-            // positional arguments reserve their spellings and before any generator binding, so a
-            // local keeps its natural spelling unless an argument already holds it.
-            let mut field_scope = Scope::strict(strict);
-            let fields = path_params
-                .iter()
-                .map(|parameter| {
-                    let position = pointer.push("parameters").push(&parameter.name);
-                    PathStructField {
-                        param: parameter.name.clone(),
-                        field: field_scope.alloc(&parameter.name, IdentRole::Field, &position),
-                        local: binding_scope.alloc(&parameter.name, IdentRole::Param, &position),
-                    }
-                })
-                .collect();
-            log.drain("path struct field", &mut field_scope);
-            names
-                .path_struct_fields
-                .insert(operation.id.clone(), fields);
+        let mut path_scope = Scope::strict(strict);
+        let mut path_names: HashMap<&str, Ident> = HashMap::new();
+        for parameter in path_params {
+            let (scope, role) = if named_path {
+                (&mut path_scope, IdentRole::Field)
+            } else {
+                (&mut scope, IdentRole::Param)
+            };
+            let ident = scope.alloc(&parameter.name, role, &parameters.push(&parameter.name));
+            path_names.insert(&parameter.name, ident);
         }
         let params = operation
             .params
             .iter()
-            .any(|parameter| !parameter.required)
-            .then(|| binding_scope.alloc("params", IdentRole::Param, pointer));
-        let body = operation
-            .request_body
-            .as_ref()
-            .and_then(|request_body| request_body.ty)
-            .map(|_| binding_scope.alloc("body", IdentRole::Param, pointer));
-        names.operation_bindings.insert(
+            .zip(setters)
+            .map(|(parameter, setter)| {
+                setter.unwrap_or_else(|| path_names[parameter.name.as_str()].clone())
+            })
+            .collect();
+        log.drain("path struct field", &mut path_scope);
+        names.request_builders.insert(
             operation.id.clone(),
-            OperationBindings {
+            RequestBuilderNames {
+                builder,
                 params,
-                body,
-                path: binding_scope.alloc("path", IdentRole::Param, pointer),
-                query: binding_scope.alloc("query", IdentRole::Param, pointer),
-                raw_query: binding_scope.alloc("raw_query", IdentRole::Param, pointer),
-                url: binding_scope.alloc("url", IdentRole::Param, pointer),
-                request: binding_scope.alloc("request", IdentRole::Param, pointer),
-                reconnect_request: binding_scope.alloc(
-                    "reconnect_request",
-                    IdentRole::Param,
-                    pointer,
-                ),
-                cookies: binding_scope.alloc("cookies", IdentRole::Param, pointer),
+                client: scope.alloc("client", IdentRole::Field, pointer),
+                path: scope.alloc("path", IdentRole::Field, pointer),
+                body: scope.alloc("body", IdentRole::Field, pointer),
             },
         );
-    }
-
-    // Allocated after every `…Params` struct, in the same scope (both are public types beside the
-    // client), so turning the option on never changes an existing struct's name.
-    if options.named_path_params {
-        for operation in &api.operations {
-            if !names.path_struct_fields.contains_key(&operation.id) {
-                continue;
-            }
+        if named_path {
             names.path_structs.insert(
                 operation.id.clone(),
-                params_scope.alloc(
+                path_struct_scope.alloc(
                     &format!("{} path", operation.id.0),
                     IdentRole::Type,
-                    &operation.provenance.pointer,
+                    pointer,
                 ),
             );
         }
     }
 
     log.drain("client method", &mut operation_scope);
-    log.drain("parameters struct", &mut params_scope);
+    log.drain("request builder", &mut builder_scope);
+    log.drain("path parameters struct", &mut path_struct_scope);
+    log.drain("operation error type", &mut error_scope);
+    log.drain("operation response enum", &mut response_scope);
+
+    let xml = api.xml_types();
 
     for (id, def) in api.types.iter() {
         if !live.contains(&id) {
@@ -612,11 +600,13 @@ pub fn allocate(api: &Api, options: &NameOptions, diags: &mut Diagnostics) -> Na
                 }
                 // The flatten overflow field shares the struct's field scope, so it is disambiguated
                 // against any declared property (e.g. one named `additional`) instead of emitting a
-                // second literal `additional` field that would fail to compile.
-                if matches!(
-                    object.additional,
-                    AdditionalProps::Typed(_) | AdditionalProps::Allow
-                ) {
+                // second literal `additional` field that would fail to compile. The XML codec cannot
+                // write a flattened map, so an open XML object has none.
+                if match object.additional {
+                    AdditionalProps::Typed(_) => true,
+                    AdditionalProps::Allow => !xml.contains(&id),
+                    AdditionalProps::Deny => false,
+                } {
                     names.struct_overflow.insert(
                         id,
                         scope.alloc("additional", IdentRole::Field, &def.provenance.pointer),

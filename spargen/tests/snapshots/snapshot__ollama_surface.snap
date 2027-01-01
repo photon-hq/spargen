@@ -15,21 +15,53 @@ operations (12):
   push
   show
   version
-types (74):
+types (106):
   BlockingClient
+  ChatBuilder
   ChatError
   Client
+  CopyBuilder
   CopyError
+  CreateBuilder
   CreateError
+  DeleteBuilder
   DeleteError
+  EmbedBuilder
   EmbedError
+  GenerateBuilder
   GenerateError
+  ListBuilder
   ListError
+  PsBuilder
   PsError
+  PullBuilder
   PullError
+  PushBuilder
   PushError
+  ShowBuilder
   ShowError
+  VersionBuilder
   VersionError
+  builders::ChatMessageBuilder
+  builders::ChatRequestBuilder
+  builders::ChatRequestformatVariant1Builder
+  builders::CopyRequestBuilder
+  builders::CreateRequestBuilder
+  builders::CreateRequestparametersBuilder
+  builders::DeleteRequestBuilder
+  builders::EmbedRequestBuilder
+  builders::GenerateRequestBuilder
+  builders::GenerateRequestformatVariant1Builder
+  builders::ModelOptionsBuilder
+  builders::PullRequestBuilder
+  builders::PushRequestBuilder
+  builders::ShowRequestBuilder
+  builders::ToolCallBuilder
+  builders::ToolCallfunctionBuilder
+  builders::ToolCallfunctionargumentsBuilder
+  builders::ToolDefinitionBuilder
+  builders::ToolDefinitionfunctionBuilder
+  builders::ToolDefinitionfunctionparametersBuilder
   types::ChatMessage
   types::ChatMessagerole
   types::ChatRequest

@@ -1,0 +1,133 @@
+openapi: 3.1.0
+info: { title: Widgets, version: 1.0.0 }
+paths:
+  /widgets:
+    get:
+      operationId: listWidgets
+      parameters:
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: Listed
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Widget' } }
+        '400':
+          description: Rejected
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404': { description: Missing }
+    post:
+      operationId: createWidget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewWidget' }
+      responses:
+        '201':
+          description: Created
+          headers:
+            Location: { required: true, schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+  /widgets/{widgetId}:
+    get:
+      operationId: getWidget
+      parameters:
+        - { name: widgetId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Widget' }
+        '202': { description: Still being made }
+    delete:
+      operationId: deleteWidget
+      parameters:
+        - { name: widgetId, in: path, required: true, schema: { type: string } }
+        - { name: expectedVersion, in: query, required: true, schema: { type: integer } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Deleted }
+  /widgets/{widgetId}/retire:
+    post:
+      operationId: retireWidget
+      parameters:
+        - { name: widgetId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Retired }
+  /widgets/{widgetId}/parts/{partId}:
+    put:
+      operationId: replacePart
+      parameters:
+        - { name: widgetId, in: path, required: true, schema: { type: string } }
+        - { name: partId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Dimensions' }
+      responses:
+        '204': { description: Replaced }
+components:
+  schemas:
+    Dimensions:
+      type: object
+      required: [width]
+      properties:
+        width: { type: integer }
+        height: { type: integer }
+      additionalProperties: false
+    NewWidget:
+      type: object
+      required: [name, finish]
+      properties:
+        name: { type: string }
+        finish: { $ref: '#/components/schemas/Finish' }
+        dimensions: { $ref: '#/components/schemas/Dimensions' }
+        parent: { $ref: '#/components/schemas/NewWidget' }
+      additionalProperties: false
+    Finish:
+      type: string
+      enum: [matte, gloss]
+    Status:
+      type: string
+      enum: [active, retired]
+    Widget:
+      type: object
+      required: [id, name, status, shape]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        status: { $ref: '#/components/schemas/Status' }
+        shape: { $ref: '#/components/schemas/Shape' }
+    Shape:
+      oneOf:
+        - $ref: '#/components/schemas/Circle'
+        - $ref: '#/components/schemas/Square'
+      discriminator:
+        propertyName: kind
+        mapping:
+          circle: '#/components/schemas/Circle'
+          square: '#/components/schemas/Square'
+    Circle:
+      type: object
+      required: [kind, radius]
+      properties:
+        kind: { type: string, const: circle }
+        radius: { type: integer }
+    Square:
+      type: object
+      required: [kind, side]
+      properties:
+        kind: { type: string, const: square }
+        side: { type: integer }
+    Problem:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string }

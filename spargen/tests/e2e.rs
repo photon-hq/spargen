@@ -493,6 +493,239 @@ fn named_path_params_take_two_or_more_path_parameters_by_name() {
     }
 }
 
+/// Changes to `fixtures/compatible-changes.yaml` that a contract may make without breaking its
+/// callers: what changes, and the text replaced by it.
+const COMPATIBLE_CHANGES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "optional_parameter_added",
+        &[
+            // An operation that already had one, one that had none, and one beside a `…Path`.
+            (
+                "        - { name: limit, in: query, schema: { type: integer } }\n",
+                "        - { name: limit, in: query, schema: { type: integer } }\n        - { name: cursor, in: query, schema: { type: string } }\n",
+            ),
+            (
+                "      operationId: createWidget\n",
+                "      operationId: createWidget\n      parameters:\n        - { name: Idempotency-Key, in: header, schema: { type: string } }\n",
+            ),
+            (
+                "        - { name: partId, in: path, required: true, schema: { type: string } }\n",
+                "        - { name: partId, in: path, required: true, schema: { type: string } }\n        - { name: If-Match, in: header, schema: { type: string } }\n",
+            ),
+        ],
+    ),
+    (
+        "required_parameter_made_optional",
+        &[
+            (
+                "name: expectedVersion, in: query, required: true",
+                "name: expectedVersion, in: query",
+            ),
+            (
+                "name: Idempotency-Key, in: header, required: true",
+                "name: Idempotency-Key, in: header",
+            ),
+        ],
+    ),
+    (
+        "optional_body_field_added",
+        &[
+            (
+                "        height: { type: integer }\n",
+                "        height: { type: integer }\n        depth: { type: integer }\n        clone: { type: boolean }\n        default: { type: boolean }\n",
+            ),
+            (
+                "        finish: { $ref: '#/components/schemas/Finish' }\n",
+                "        finish: { $ref: '#/components/schemas/Finish' }\n        color: { type: string }\n",
+            ),
+        ],
+    ),
+    (
+        "body_field_made_optional",
+        &[("      required: [name, finish]\n", "")],
+    ),
+    (
+        "body_made_optional",
+        &[(
+            "        required: true\n        content:\n          application/json:\n            schema: { $ref: '#/components/schemas/NewWidget' }",
+            "        required: false\n        content:\n          application/json:\n            schema: { $ref: '#/components/schemas/NewWidget' }",
+        )],
+    ),
+    (
+        "optional_body_added",
+        &[(
+            "      operationId: retireWidget\n",
+            "      operationId: retireWidget\n      requestBody:\n        content:\n          application/json:\n            schema: { $ref: '#/components/schemas/Dimensions' }\n",
+        )],
+    ),
+    (
+        "value_made_nullable",
+        &[
+            (
+                "name: limit, in: query, schema: { type: integer }",
+                "name: limit, in: query, schema: { type: [integer, 'null'] }",
+            ),
+            (
+                "      required: [name, finish]\n      properties:\n        name: { type: string }\n",
+                "      required: [name, finish]\n      properties:\n        name: { type: [string, 'null'] }\n",
+            ),
+            (
+                "        dimensions: { $ref: '#/components/schemas/Dimensions' }\n",
+                "        dimensions: { oneOf: [{ $ref: '#/components/schemas/Dimensions' }, { type: 'null' }] }\n",
+            ),
+        ],
+    ),
+    (
+        "request_value_added",
+        &[("enum: [matte, gloss]", "enum: [matte, gloss, satin]")],
+    ),
+    (
+        "response_extended",
+        &[
+            // A field, an enum value, a union member, a header, and a success and an error status.
+            (
+                "      required: [id, name, status, shape]\n      properties:\n",
+                "      required: [id, name, status, shape, revision]\n      properties:\n        revision: { type: integer }\n",
+            ),
+            ("enum: [active, retired]", "enum: [active, retired, archived]"),
+            (
+                "        - $ref: '#/components/schemas/Square'\n",
+                "        - $ref: '#/components/schemas/Square'\n        - $ref: '#/components/schemas/Line'\n",
+            ),
+            (
+                "          square: '#/components/schemas/Square'\n",
+                "          square: '#/components/schemas/Square'\n          line: '#/components/schemas/Line'\n",
+            ),
+            (
+                "    Problem:\n",
+                "    Line:\n      type: object\n      required: [kind, length]\n      properties:\n        kind: { type: string, const: line }\n        length: { type: integer }\n    Problem:\n",
+            ),
+            (
+                "            Location: { required: true, schema: { type: string } }\n",
+                "            Location: { required: true, schema: { type: string } }\n            Request-Id: { schema: { type: string } }\n",
+            ),
+            (
+                "        '202': { description: Still being made }\n",
+                "        '202': { description: Still being made }\n        '204': { description: Gone }\n",
+            ),
+            (
+                "        '404': { description: Missing }\n",
+                "        '404': { description: Missing }\n        '503': { description: Unavailable }\n",
+            ),
+        ],
+    ),
+];
+
+/// A later version of the contract may add to it, or ask for less, without breaking a caller: the
+/// caller written against the first version compiles unchanged against every later client.
+#[test]
+fn a_caller_compiles_unchanged_after_a_compatible_contract_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let first = include_str!("fixtures/compatible-changes.yaml");
+    let apply = |contract: &str, edits: &[(&str, &str)]| {
+        edits
+            .iter()
+            .fold(contract.to_owned(), |contract, (old, new)| {
+                assert_eq!(
+                    contract.matches(old).count(),
+                    1,
+                    "`{old}` is in the contract once"
+                );
+                contract.replace(old, new)
+            })
+    };
+    let mut contracts = vec![("first_version", first.to_owned())];
+    contracts.extend(
+        COMPATIBLE_CHANGES
+            .iter()
+            .map(|(name, edits)| (*name, apply(first, edits))),
+    );
+
+    std::fs::write(
+        root.join("caller.rs"),
+        include_str!("fixtures/compatible-changes-caller.rs"),
+    )
+    .unwrap();
+    let mut clients = Vec::new();
+    for (name, contract) in contracts {
+        let spec = root.join(format!("{name}.yaml"));
+        std::fs::write(&spec, contract).unwrap();
+        let out = root.join("clients").join(name);
+        generate_fixture_crate(&spec, &out, name);
+        let module = out.join("src/lib.rs");
+        let report = spargen::generate(
+            &Spec::new(Utf8PathBuf::from_path_buf(spec).unwrap())
+                .named_path_params(true)
+                .build(Utf8PathBuf::from_path_buf(module.clone()).unwrap())
+                .cargo(CargoIntegration::Off),
+        );
+        assert_eq!(report.outcome, Outcome::Generated, "{name}: {report:#?}");
+        let code = std::fs::read_to_string(&module).unwrap();
+        assert!(!clients.contains(&code), "`{name}` changes the client");
+        clients.push(code);
+
+        let caller = root.join("callers").join(name);
+        std::fs::create_dir_all(&caller).unwrap();
+        std::fs::write(
+            caller.join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "{name}_caller"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+path = "../../caller.rs"
+
+[dependencies]
+widgets = {{ package = "{name}", path = "../../clients/{name}", features = ["blocking"] }}
+"#
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"clients/*\", \"callers/*\"]\n",
+    )
+    .unwrap();
+
+    let refusals = root.join("clients/first_version/tests/refusals.rs");
+    std::fs::create_dir_all(refusals.parent().unwrap()).unwrap();
+    std::fs::write(
+        refusals,
+        include_str!("fixtures/compatible-changes-refusals.rs")
+            .replace("use widgets::", "use first_version::"),
+    )
+    .unwrap();
+    for args in [
+        &["check", "--workspace", "--keep-going"][..],
+        &["test", "-p", "first_version", "--all-features"],
+        &[
+            "clippy",
+            "--workspace",
+            "--all-features",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ] {
+        let output = Command::new("cargo")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn generated_module_compiles_in_basic_oas31_crate() {
     let temp = tempfile::tempdir().unwrap();
@@ -595,7 +828,7 @@ fn blocking_method_round_trips_against_a_mock() {
 
     let base = format!("http://{addr}");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    let response = client.get_multi().expect("blocking get_multi round-trips");
+    let response = client.get_multi().send().expect("blocking get_multi round-trips");
     assert_eq!(response.status(), 200);
     match response.into_inner() {
         basic_client::GetMultiResponse::Status200(ok) => assert_eq!(ok.ok, "yes"),
@@ -639,18 +872,15 @@ fn typed_parameters_follow_openapi_wire_rules() {
 
     let workflow_id: basic_client::types::WorkflowId =
         serde_json::from_str(r#""build.yml""#).unwrap();
-    let params = basic_client::SerializeParamsParams::default()
-        .labels(vec!["bug".to_owned(), "api".to_owned()])
-        .compact(vec!["one".to_owned(), "two".to_owned()])
-        .session(vec!["a".to_owned(), "b".to_owned()]);
     let client = basic_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
     client
-        .serialize_params(
-            vec![1, 2],
-            workflow_id,
-            vec!["fast".to_owned(), "safe".to_owned()],
-            Some(params),
-        )
+        .serialize_params(vec![1, 2])
+        .workflow_id(workflow_id)
+        .x_flags(vec!["fast".to_owned(), "safe".to_owned()])
+        .labels(vec!["bug".to_owned(), "api".to_owned()])
+        .compact(vec!["one".to_owned(), "two".to_owned()])
+        .session(vec!["a".to_owned(), "b".to_owned()])
+        .send()
         .unwrap();
 
     server.join().unwrap();
@@ -708,23 +938,23 @@ fn every_parameter_style_serializes_onto_the_wire() {
         stream.flush().unwrap();
     });
 
-    let params = basic_client::SerializeStylesParams::default()
-        .space(vec!["one".to_owned(), "a b".to_owned()])
-        .pipe(vec!["one".to_owned(), "a|b".to_owned()])
-        .deep(basic_client::types::DeepFilter {
-            kind: "wide".to_owned(),
-            limit: Some(3),
-            additional: Default::default(),
-        })
-        .reserved("a/b?c".to_owned());
+    let deep = basic_client::types::DeepFilter::builder()
+        .kind("wide".to_owned())
+        .limit(3)
+        .build()
+        .unwrap();
     let client = basic_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
     client
         .serialize_styles(
             vec!["one".to_owned(), "a,b".to_owned()],
             vec!["x".to_owned(), "y".to_owned()],
             "a/b?c#d%e".to_owned(),
-            Some(params),
         )
+        .space(vec!["one".to_owned(), "a b".to_owned()])
+        .pipe(vec!["one".to_owned(), "a|b".to_owned()])
+        .deep(deep)
+        .reserved("a/b?c".to_owned())
+        .send()
         .unwrap();
 
     server.join().unwrap();
@@ -768,18 +998,18 @@ fn form_urlencoded_body_bytes_follow_the_encoding_object() {
     });
 
     let client = basic_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
-    client
-        .submit_form(&basic_client::types::RequestBody75618f63 {
-            name: "Ada Lovelace".to_owned(),
-            tags: vec!["a".to_owned(), "b".to_owned()],
-            blob: basic_client::types::DeepFilter {
-                kind: "wide".to_owned(),
-                limit: Some(3),
-                additional: Default::default(),
-            },
-            additional: Default::default(),
-        })
+    let blob = basic_client::types::DeepFilter::builder()
+        .kind("wide".to_owned())
+        .limit(3)
+        .build()
         .unwrap();
+    let form = basic_client::types::RequestBody75618f63::builder()
+        .name("Ada Lovelace".to_owned())
+        .tags(vec!["a".to_owned(), "b".to_owned()])
+        .blob(blob)
+        .build()
+        .unwrap();
+    client.submit_form().body(&form).send().unwrap();
 
     server.join().unwrap();
 }
@@ -825,15 +1055,13 @@ fn multipart_parts_carry_their_resolved_content_types() {
     });
 
     let client = basic_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
-    client
-        .upload_file(&basic_client::types::RequestBody {
-            file: bytes::Bytes::from_static(b"\x00\x01binary"),
-            caption: "a caption".to_owned(),
-            count: None,
-            tags: Some(vec!["x".to_owned()]),
-            additional: Default::default(),
-        })
+    let form = basic_client::types::RequestBody::builder()
+        .file(bytes::Bytes::from_static(b"\x00\x01binary"))
+        .caption("a caption".to_owned())
+        .tags(vec!["x".to_owned()])
+        .build()
         .unwrap();
+    client.upload_file().body(&form).send().unwrap();
 
     server.join().unwrap();
 }
@@ -864,7 +1092,9 @@ fn required_path_query_parameter_is_not_shadowed_by_codegen_local() {
 
     let client = basic_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
     client
-        .read_file("/tmp/example.txt".to_owned())
+        .read_file()
+        .path("/tmp/example.txt".to_owned())
+        .send()
         .expect("read_file sends the caller-provided path query value");
 
     server.join().unwrap();
@@ -894,7 +1124,7 @@ fn serve_once(content_type: &str, status: &str, body: &'static [u8]) -> (String,
 fn textual_vendor_and_binary_responses_use_raw_wire_codecs() {
     let (base, server) = serve_once("text/html", "200 OK", b"<p>Hello</p>");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    assert_eq!(client.render_html().unwrap().into_inner(), "<p>Hello</p>");
+    assert_eq!(client.render_html().send().unwrap().into_inner(), "<p>Hello</p>");
     server.join().unwrap();
 
     let (base, server) = serve_once(
@@ -903,12 +1133,12 @@ fn textual_vendor_and_binary_responses_use_raw_wire_codecs() {
         b" /\\_/\\\n( o.o )",
     );
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    assert_eq!(client.get_octocat().unwrap().into_inner(), " /\\_/\\\n( o.o )");
+    assert_eq!(client.get_octocat().send().unwrap().into_inner(), " /\\_/\\\n( o.o )");
     server.join().unwrap();
 
     let (base, server) = serve_once("application/octet-stream", "200 OK", b"\0raw\xff");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    assert_eq!(client.download_raw().unwrap().into_inner().as_ref(), b"\0raw\xff");
+    assert_eq!(client.download_raw().send().unwrap().into_inner().as_ref(), b"\0raw\xff");
     server.join().unwrap();
 }
 
@@ -923,17 +1153,17 @@ fn wildcard_files_preserve_bytes_for_binary_text_and_json_content_types() {
     ] {
         let (base, server) = serve_once(media, "200 OK", body);
         let client = basic_client::BlockingClient::new(&base).unwrap();
-        assert_eq!(client.download_wildcard().unwrap().into_inner().as_ref(), body);
+        assert_eq!(client.download_wildcard().send().unwrap().into_inner().as_ref(), body);
         server.join().unwrap();
     }
     let (base, server) = serve_once("image/png", "200 OK", b"\0raw\xff");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    assert_eq!(client.download_without_schema().unwrap().into_inner().as_ref(), b"\0raw\xff");
+    assert_eq!(client.download_without_schema().send().unwrap().into_inner().as_ref(), b"\0raw\xff");
     server.join().unwrap();
 
     let (base, server) = serve_once("application/json", "404 Not Found", b"\"missing\"");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.download_wildcard().unwrap_err() {
+    match client.download_wildcard().send().unwrap_err() {
         basic_client::Error::Api(response) => assert_eq!(response.into_inner(), "missing"),
         other => panic!("expected documented JSON error, got {other:?}"),
     }
@@ -945,7 +1175,7 @@ fn wildcard_files_preserve_bytes_for_binary_text_and_json_content_types() {
 fn textual_documented_errors_decode_without_json_quotes() {
     let (base, server) = serve_once("text/plain", "400 Bad Request", b"plain failure");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_text_error().unwrap_err() {
+    match client.get_text_error().send().unwrap_err() {
         basic_client::Error::Api(response) => assert_eq!(response.into_inner(), "plain failure"),
         other => panic!("expected typed textual API error, got {other:?}"),
     }
@@ -956,7 +1186,7 @@ fn textual_documented_errors_decode_without_json_quotes() {
 fn a_documented_not_modified_is_a_result_not_an_error() {
     let (base, server) = serve_once("application/json", "304 Not Modified", b"");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    let response = client.get_cached().expect("a documented 304 is not an error");
+    let response = client.get_cached().send().expect("a documented 304 is not an error");
     assert_eq!(response.status(), 304);
     assert!(matches!(
         response.into_inner(),
@@ -966,7 +1196,7 @@ fn a_documented_not_modified_is_a_result_not_an_error() {
 
     let (base, server) = serve_once("application/json", "200 OK", b"{\"v\":\"x\"}");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_cached().unwrap().into_inner() {
+    match client.get_cached().send().unwrap().into_inner() {
         basic_client::GetCachedResponse::Status200(body) => assert_eq!(body.v, "x"),
         other => panic!("expected the 200 variant, got {other:?}"),
     }
@@ -975,7 +1205,7 @@ fn a_documented_not_modified_is_a_result_not_an_error() {
     // A status the operation does not declare is still an error.
     let (base, server) = serve_once("application/json", "412 Precondition Failed", b"\"no\"");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_cached().unwrap_err() {
+    match client.get_cached().send().unwrap_err() {
         basic_client::Error::UnexpectedStatus { status, .. } => assert_eq!(status, 412),
         other => panic!("expected an unexpected-status error, got {other:?}"),
     }
@@ -986,7 +1216,7 @@ fn a_documented_not_modified_is_a_result_not_an_error() {
 fn multi_status_dispatch_uses_each_status_media_codec() {
     let (base, server) = serve_once("text/plain", "200 OK", b"plain success");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_raw_multi().unwrap().into_inner() {
+    match client.get_raw_multi().send().unwrap().into_inner() {
         basic_client::GetRawMultiResponse::Status200(body) => {
             assert_eq!(body.as_str(), "plain success")
         }
@@ -996,7 +1226,7 @@ fn multi_status_dispatch_uses_each_status_media_codec() {
 
     let (base, server) = serve_once("application/octet-stream", "201 Created", b"raw success");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_raw_multi().unwrap().into_inner() {
+    match client.get_raw_multi().send().unwrap().into_inner() {
         basic_client::GetRawMultiResponse::Status201(body) => {
             assert_eq!(&body[..], b"raw success")
         }
@@ -1006,7 +1236,7 @@ fn multi_status_dispatch_uses_each_status_media_codec() {
 
     let (base, server) = serve_once("application/octet-stream", "409 Conflict", b"raw failure");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.get_raw_multi().unwrap_err() {
+    match client.get_raw_multi().send().unwrap_err() {
         basic_client::Error::Api(response) => match response.into_inner() {
             basic_client::GetRawMultiError::Status409(body) => {
                 assert_eq!(&body[..], b"raw failure")
@@ -1020,17 +1250,18 @@ fn multi_status_dispatch_uses_each_status_media_codec() {
 
 #[test]
 fn xml_error_enum_types_every_documented_status() {
-    let order = basic_client::types::XmlOrder {
-        id: 1,
-        sku: "ABC".to_owned(),
-    };
+    let order = basic_client::types::XmlOrder::builder()
+        .id(1)
+        .sku("ABC".to_owned())
+        .build()
+        .unwrap();
     let (base, server) = serve_once(
         "application/xml",
         "422 Unprocessable Entity",
         b"<XmlReceipt><ReceiptCode>BAD</ReceiptCode></XmlReceipt>",
     );
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.submit_order(&order).unwrap_err() {
+    match client.submit_order().body(&order).send().unwrap_err() {
         basic_client::Error::Api(response) => match response.into_inner() {
             basic_client::SubmitOrderError::Status422(receipt) => assert_eq!(receipt.code, "BAD"),
             other => panic!("expected XML 422 variant, got {other:?}"),
@@ -1041,7 +1272,7 @@ fn xml_error_enum_types_every_documented_status() {
 
     let (base, server) = serve_once("text/plain", "404 Not Found", b"");
     let client = basic_client::BlockingClient::new(&base).unwrap();
-    match client.submit_order(&order).unwrap_err() {
+    match client.submit_order().body(&order).send().unwrap_err() {
         basic_client::Error::Api(response) => {
             assert!(matches!(
                 response.into_inner(),
@@ -1400,13 +1631,13 @@ fn multipart_body_struct_has_typed_form_part_fields() {
     // optional `count`/`tags` are `Option`. Constructing the value proves the field types; the
     // generated `upload_file` method (compiled here) builds the `reqwest::multipart::Form` from it,
     // which compiles only with reqwest's `multipart` feature enabled.
-    let body = basic_client::types::RequestBody {
-        file: bytes::Bytes::from_static(b"hello"),
-        caption: "a caption".to_owned(),
-        count: Some(3),
-        tags: Some(vec!["x".to_owned(), "y".to_owned()]),
-        additional: Default::default(),
-    };
+    let body = basic_client::types::RequestBody::builder()
+        .file(bytes::Bytes::from_static(b"hello"))
+        .caption("a caption".to_owned())
+        .count(3)
+        .tags(vec!["x".to_owned(), "y".to_owned()])
+        .build()
+        .unwrap();
     assert_eq!(&body.file[..], b"hello");
     assert_eq!(body.caption, "a caption");
     assert_eq!(body.count, Some(3));
@@ -1432,10 +1663,11 @@ fn xml_body_types_carry_attribute_and_rename() {
     // child element, and `XmlReceipt.code` is renamed via `xml.name` to `ReceiptCode`. The generated
     // crate depends on quick-xml (proving the conditional `xml` feature was enabled in its
     // Cargo.toml), so this exercises the same codec the `submit_order` method's `to_xml`/decode use.
-    let order = basic_client::types::XmlOrder {
-        id: 42,
-        sku: "ABC".to_owned(),
-    };
+    let order = basic_client::types::XmlOrder::builder()
+        .id(42)
+        .sku("ABC".to_owned())
+        .build()
+        .unwrap();
     let xml = quick_xml::se::to_string(&order).unwrap();
     assert!(xml.contains("id=\"42\""), "{xml}");
     assert!(xml.contains("<sku>ABC</sku>"), "{xml}");
@@ -1463,26 +1695,47 @@ fn json_only_schema_with_xml_metadata_keeps_original_json_names() {
     assert!(!back.contains("ProductSku"), "{back}");
 }
 
-#[test]
-fn optional_params_construct_via_fluent_setters() {
-    // Issue #18: each optional param on a `…Params` struct gets a `#[must_use]` consuming setter
-    // named after its field, taking the field's inner `T` (never `Option<T>`) and storing `Some`.
-    // `getUser` has an ordinary optional query param (`page` → `Option<i64>`) and a NULLABLE optional
-    // one (`filter`, `type: [integer, "null"]` → `Option<i64>`); the setter for the nullable param
-    // must still take the bare `i64`. Building via `default().setter(x)` must compile and set fields.
-    let params = basic_client::GetUserParams::default()
-        .page(2)
-        .filter(7);
-    assert_eq!(params.page, Some(2));
-    assert_eq!(params.filter, Some(7));
+#[derive(Debug, Default)]
+struct CaptureUrl(std::sync::Mutex<Option<String>>);
 
-    // Back-compat: the struct still derives `Default` and keeps public fields, so the pre-existing
-    // struct-literal form is unchanged.
-    let literal = basic_client::GetUserParams {
-        page: Some(2),
-        ..Default::default()
-    };
-    assert_eq!(literal.filter, None);
+impl basic_client::HttpBackend for CaptureUrl {
+    fn execute(&self, request: reqwest::Request) -> basic_client::ExecuteFuture<'_> {
+        *self.0.lock().unwrap() = Some(request.url().to_string());
+        // Stop at the transport boundary: no socket, service or asynchronous runtime needed.
+        Box::pin(std::future::pending())
+    }
+}
+
+#[test]
+fn optional_params_are_set_through_fluent_setters() {
+    // Each optional param is a consuming setter on the request, taking the inner `T` (never
+    // `Option<T>`). `getUser` has an ordinary optional query param (`page`) and a NULLABLE optional
+    // one (`filter`, `type: [integer, "null"]`), whose setter takes the bare `i64` or an `Option`.
+    // An unset param is not sent at all, and neither is one set to `None`.
+    use std::future::Future;
+    type Setters = fn(basic_client::GetUserBuilder<'_>) -> basic_client::GetUserBuilder<'_>;
+    let cases: [(Setters, &str); 4] = [
+        (|request| request, ""),
+        (|request| request.page(2).filter(7), "?page=2&filter=7"),
+        (|request| request.filter(Some(7)).r#type("t".to_owned()), "?filter=7&type=t"),
+        (|request| request.filter(None), ""),
+    ];
+    for (set, query) in cases {
+        let backend = std::sync::Arc::new(CaptureUrl::default());
+        let client = basic_client::Client::with_backend(backend.clone(), "https://api.example.com")
+            .unwrap()
+            .with_credential(
+                "bearer",
+                basic_client::Credential::Bearer("token".to_owned().into()),
+            );
+        let mut call = std::pin::pin!(set(client.get_user("u".to_owned())).send());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        assert_eq!(
+            backend.0.lock().unwrap().as_deref(),
+            Some(format!("https://api.example.com/users/u{query}").as_str())
+        );
+    }
 }
 
 #[test]
@@ -1749,7 +2002,7 @@ fn assert_reconnect_policy_is_public<P: ReconnectPolicy>() {}
     // method exists in the emitted source so a regression that drops QUERY is caught.
     let generated = std::fs::read_to_string(out.join("src/lib.rs")).unwrap();
     assert!(
-        generated.contains("pub async fn search_records"),
+        generated.contains("pub fn search_records"),
         "QUERY operation should emit a client method"
     );
     assert!(
@@ -1761,7 +2014,7 @@ fn assert_reconnect_policy_is_public<P: ReconnectPolicy>() {}
     // the stream as its JSON `data.contentSchema`, not as the envelope object.
     let flat: String = generated.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        flat.contains("pub async fn stream_events"),
+        flat.contains("pub fn stream_events"),
         "streaming operation should emit a client method"
     );
     assert!(
@@ -1820,14 +2073,17 @@ fn oas32_constructs_reach_the_wire() {
         "https://eu.example.com/v2"
     );
 
-    let params = oas32_client::ListRecordsParams::default()
-        .filter(oas32_client::types::Query {
-            term: Some("a b".to_owned()),
-            additional: Default::default(),
-        })
-        .session("a/b".to_owned());
+    let filter = oas32_client::types::Query::builder()
+        .term("a b".to_owned())
+        .build()
+        .unwrap();
     let client = oas32_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
-    let response = client.list_records(Some(params)).unwrap();
+    let response = client
+        .list_records()
+        .filter(filter)
+        .session("a/b".to_owned())
+        .send()
+        .unwrap();
 
     // Documented response headers are read through a typed accessor, as an explicit second step —
     // a malformed header can never turn a successful call into a failure.
@@ -1880,7 +2136,7 @@ fn omit_overlay_removes_unsupported_operation() {
 /// the representative union/allOf types (a discriminated union, a structurally-disjoint
 /// string-vs-array union, a required-key-disjoint closed-object union, a nullable-variant union, and
 /// an `allOf`-merged struct), then add `proptest` as a dev-dependency OF THE HARNESS-SCAFFOLDED
-/// CRATE ONLY and drive a generated `tests/roundtrip.rs` that round-trips MANY random values through
+/// CRATE ONLY and drive a `roundtrip` module appended to it that round-trips MANY random values through
 /// the real emitted serde code. The types derive `Serialize`/`Deserialize` but NOT `PartialEq`, so
 /// stability is asserted via re-serialized `serde_json::Value` equality (serialize→deserialize→
 /// serialize is a fixed point) — this catches a disjoint union misrouting a value to the wrong
@@ -1908,11 +2164,14 @@ fn union_and_allof_roundtrip_under_proptest() {
     manifest.push_str("\n[dev-dependencies]\nproptest = \"1\"\n");
     std::fs::write(out.join("Cargo.toml"), manifest).unwrap();
 
-    std::fs::create_dir_all(out.join("tests")).unwrap();
-    std::fs::write(out.join("tests/roundtrip.rs"), ROUNDTRIP_TEST).unwrap();
+    // The models are response-only, so only code inside the crate can build one field by field.
+    let path = out.join("src/lib.rs");
+    let mut code = std::fs::read_to_string(&path).unwrap();
+    code.push_str(ROUNDTRIP_TEST);
+    std::fs::write(path, code).unwrap();
 
     let status = Command::new("cargo")
-        .args(["test", "--test", "roundtrip"])
+        .args(["test", "--lib", "roundtrip"])
         .current_dir(&out)
         .status()
         .unwrap();
@@ -1922,151 +2181,154 @@ fn union_and_allof_roundtrip_under_proptest() {
     );
 }
 
-/// The generated `tests/roundtrip.rs` for [`union_and_allof_roundtrip_under_proptest`]. Hand-written
+/// The `roundtrip` module appended to the generated crate for [`union_and_allof_roundtrip_under_proptest`]. Hand-written
 /// proptest strategies span each type's value space; each type asserts the serialize→deserialize→
 /// serialize `serde_json::Value` fixed point over 64 random cases, and the two disjoint unions plus
 /// the discriminated union additionally assert a value built as variant K is not misrouted on decode.
 const ROUNDTRIP_TEST: &str = r####"
-use proptest::prelude::*;
-use roundtrip_client::types;
+#[cfg(test)]
+mod roundtrip {
+    use proptest::prelude::*;
+    use super::types;
 
-/// serialize → deserialize → serialize is a fixed point on the JSON value (the types lack
-/// `PartialEq`, so equality is asserted on the re-serialized `serde_json::Value`). A misrouted
-/// disjoint-union value or a dropped `allOf` field would make the second serialization differ.
-fn roundtrip_stable<T>(value: &T) -> Result<(), TestCaseError>
-where
-    T: serde::Serialize + serde::de::DeserializeOwned,
-{
-    let first = serde_json::to_value(value).expect("serialize");
-    let back: T = serde_json::from_value(first.clone()).expect("deserialize");
-    let second = serde_json::to_value(&back).expect("re-serialize");
-    prop_assert_eq!(first, second);
-    Ok(())
-}
+    /// serialize → deserialize → serialize is a fixed point on the JSON value (the types lack
+    /// `PartialEq`, so equality is asserted on the re-serialized `serde_json::Value`). A misrouted
+    /// disjoint-union value or a dropped `allOf` field would make the second serialization differ.
+    fn roundtrip_stable<T>(value: &T) -> Result<(), TestCaseError>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let first = serde_json::to_value(value).expect("serialize");
+        let back: T = serde_json::from_value(first.clone()).expect("deserialize");
+        let second = serde_json::to_value(&back).expect("re-serialize");
+        prop_assert_eq!(first, second);
+        Ok(())
+    }
 
-// Discriminated union (Cat DECLARES the `petType` tag, Dog does not). The tag value is fixed to the
-// variant's mapping key so the payload routes back to the variant it was built as; `name`/`bark` are
-// random.
-fn pet_strategy() -> impl Strategy<Value = types::Pet> {
-    prop_oneof![
-        "[a-zA-Z0-9 ]{0,16}".prop_map(|name| types::Pet::Cat(Box::new(types::Cat {
-            pet_type: "cat".to_owned(),
-            name,
-            additional: Default::default(),
-        }))),
-        any::<bool>().prop_map(|bark| {
-            types::Pet::Dog(Box::new(types::Dog {
-                bark,
+    // Discriminated union (Cat DECLARES the `petType` tag, Dog does not). The tag value is fixed to the
+    // variant's mapping key so the payload routes back to the variant it was built as; `name`/`bark` are
+    // random.
+    fn pet_strategy() -> impl Strategy<Value = types::Pet> {
+        prop_oneof![
+            "[a-zA-Z0-9 ]{0,16}".prop_map(|name| types::Pet::Cat(Box::new(types::Cat {
+                pet_type: "cat".to_owned(),
+                name,
                 additional: Default::default(),
-            }))
-        }),
-    ]
-}
-
-// Structurally-disjoint union: a bare string vs an array of strings (distinct JSON categories).
-fn string_or_list_strategy() -> impl Strategy<Value = types::StringOrList> {
-    prop_oneof![
-        "[a-zA-Z0-9 ]{0,16}".prop_map(|value| {
-            types::StringOrList::StringOrListVariant0(Box::new(value))
-        }),
-        proptest::collection::vec("[a-zA-Z0-9 ]{0,8}", 0..5)
-            .prop_map(|value| types::StringOrList::StringOrListVariant1(Box::new(value))),
-    ]
-}
-
-// Nullable-variant union: the string member is nullable, hoisting nullability to the whole union, so
-// the field is `Option<StringListOrNull>` — `None` is a bare JSON `null`.
-fn notes_strategy() -> impl Strategy<Value = Option<types::StringListOrNull>> {
-    prop_oneof![
-        Just(None),
-        "[a-zA-Z0-9 ]{0,16}"
-            .prop_map(|s| Some(types::StringListOrNull::StringListOrNullVariant0(Box::new(s)))),
-        proptest::collection::vec("[a-zA-Z0-9 ]{0,8}", 0..5)
-            .prop_map(|v| Some(types::StringListOrNull::StringListOrNullVariant1(Box::new(v)))),
-    ]
-}
-
-// Required-key-disjoint union: two CLOSED objects, each carrying a unique required key.
-fn shape_strategy() -> impl Strategy<Value = types::Shape> {
-    prop_oneof![
-        (-1000.0f64..1000.0)
-            .prop_map(|radius| types::Shape::Circle(Box::new(types::Circle { radius }))),
-        (-1000.0f64..1000.0)
-            .prop_map(|side| types::Shape::Square(Box::new(types::Square { side }))),
-    ]
-}
-
-// `allOf`-merged struct: a required `$ref` base field, a required inline member field, and an
-// optional sibling.
-fn account_strategy() -> impl Strategy<Value = types::Account> {
-    (
-        "[a-zA-Z0-9]{0,12}",
-        "[a-zA-Z0-9]{0,12}",
-        proptest::option::of("[a-zA-Z0-9]{0,12}"),
-    )
-        .prop_map(|(id, label, owner)| types::Account {
-            id,
-            label,
-            owner,
-            additional: Default::default(),
-        })
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
-
-    #[test]
-    fn pet_roundtrips(value in pet_strategy()) {
-        roundtrip_stable(&value)?;
+            }))),
+            any::<bool>().prop_map(|bark| {
+                types::Pet::Dog(Box::new(types::Dog {
+                    bark,
+                    additional: Default::default(),
+                }))
+            }),
+        ]
     }
 
-    #[test]
-    fn string_or_list_roundtrips(value in string_or_list_strategy()) {
-        roundtrip_stable(&value)?;
+    // Structurally-disjoint union: a bare string vs an array of strings (distinct JSON categories).
+    fn string_or_list_strategy() -> impl Strategy<Value = types::StringOrList> {
+        prop_oneof![
+            "[a-zA-Z0-9 ]{0,16}".prop_map(|value| {
+                types::StringOrList::StringOrListVariant0(Box::new(value))
+            }),
+            proptest::collection::vec("[a-zA-Z0-9 ]{0,8}", 0..5)
+                .prop_map(|value| types::StringOrList::StringOrListVariant1(Box::new(value))),
+        ]
     }
 
-    #[test]
-    fn notes_roundtrips(value in notes_strategy()) {
-        roundtrip_stable(&value)?;
+    // Nullable-variant union: the string member is nullable, hoisting nullability to the whole union, so
+    // the field is `Option<StringListOrNull>` — `None` is a bare JSON `null`.
+    fn notes_strategy() -> impl Strategy<Value = Option<types::StringListOrNull>> {
+        prop_oneof![
+            Just(None),
+            "[a-zA-Z0-9 ]{0,16}"
+                .prop_map(|s| Some(types::StringListOrNull::StringListOrNullVariant0(Box::new(s)))),
+            proptest::collection::vec("[a-zA-Z0-9 ]{0,8}", 0..5)
+                .prop_map(|v| Some(types::StringListOrNull::StringListOrNullVariant1(Box::new(v)))),
+        ]
     }
 
-    #[test]
-    fn shape_roundtrips(value in shape_strategy()) {
-        roundtrip_stable(&value)?;
+    // Required-key-disjoint union: two CLOSED objects, each carrying a unique required key.
+    fn shape_strategy() -> impl Strategy<Value = types::Shape> {
+        prop_oneof![
+            (-1000.0f64..1000.0)
+                .prop_map(|radius| types::Shape::Circle(Box::new(types::Circle { radius }))),
+            (-1000.0f64..1000.0)
+                .prop_map(|side| types::Shape::Square(Box::new(types::Square { side }))),
+        ]
     }
 
-    #[test]
-    fn account_roundtrips(value in account_strategy()) {
-        roundtrip_stable(&value)?;
+    // `allOf`-merged struct: a required `$ref` base field, a required inline member field, and an
+    // optional sibling.
+    fn account_strategy() -> impl Strategy<Value = types::Account> {
+        (
+            "[a-zA-Z0-9]{0,12}",
+            "[a-zA-Z0-9]{0,12}",
+            proptest::option::of("[a-zA-Z0-9]{0,12}"),
+        )
+            .prop_map(|(id, label, owner)| types::Account {
+                id,
+                label,
+                owner,
+                additional: Default::default(),
+            })
     }
 
-    // Stronger property: a value built as variant K, serialized then deserialized, lands back on
-    // variant K — the custom disjoint/discriminated Deserialize never misroutes.
-    #[test]
-    fn pet_variant_not_misrouted(value in pet_strategy()) {
-        let was_cat = matches!(value, types::Pet::Cat(_));
-        let json = serde_json::to_value(&value).expect("serialize");
-        let back: types::Pet = serde_json::from_value(json).expect("deserialize");
-        prop_assert_eq!(was_cat, matches!(back, types::Pet::Cat(_)));
-    }
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
-    #[test]
-    fn string_or_list_variant_not_misrouted(value in string_or_list_strategy()) {
-        let was_string = matches!(value, types::StringOrList::StringOrListVariant0(_));
-        let json = serde_json::to_value(&value).expect("serialize");
-        let back: types::StringOrList = serde_json::from_value(json).expect("deserialize");
-        prop_assert_eq!(
-            was_string,
-            matches!(back, types::StringOrList::StringOrListVariant0(_))
-        );
-    }
+        #[test]
+        fn pet_roundtrips(value in pet_strategy()) {
+            roundtrip_stable(&value)?;
+        }
 
-    #[test]
-    fn shape_variant_not_misrouted(value in shape_strategy()) {
-        let was_circle = matches!(value, types::Shape::Circle(_));
-        let json = serde_json::to_value(&value).expect("serialize");
-        let back: types::Shape = serde_json::from_value(json).expect("deserialize");
-        prop_assert_eq!(was_circle, matches!(back, types::Shape::Circle(_)));
+        #[test]
+        fn string_or_list_roundtrips(value in string_or_list_strategy()) {
+            roundtrip_stable(&value)?;
+        }
+
+        #[test]
+        fn notes_roundtrips(value in notes_strategy()) {
+            roundtrip_stable(&value)?;
+        }
+
+        #[test]
+        fn shape_roundtrips(value in shape_strategy()) {
+            roundtrip_stable(&value)?;
+        }
+
+        #[test]
+        fn account_roundtrips(value in account_strategy()) {
+            roundtrip_stable(&value)?;
+        }
+
+        // Stronger property: a value built as variant K, serialized then deserialized, lands back on
+        // variant K — the custom disjoint/discriminated Deserialize never misroutes.
+        #[test]
+        fn pet_variant_not_misrouted(value in pet_strategy()) {
+            let was_cat = matches!(value, types::Pet::Cat(_));
+            let json = serde_json::to_value(&value).expect("serialize");
+            let back: types::Pet = serde_json::from_value(json).expect("deserialize");
+            prop_assert_eq!(was_cat, matches!(back, types::Pet::Cat(_)));
+        }
+
+        #[test]
+        fn string_or_list_variant_not_misrouted(value in string_or_list_strategy()) {
+            let was_string = matches!(value, types::StringOrList::StringOrListVariant0(_));
+            let json = serde_json::to_value(&value).expect("serialize");
+            let back: types::StringOrList = serde_json::from_value(json).expect("deserialize");
+            prop_assert_eq!(
+                was_string,
+                matches!(back, types::StringOrList::StringOrListVariant0(_))
+            );
+        }
+
+        #[test]
+        fn shape_variant_not_misrouted(value in shape_strategy()) {
+            let was_circle = matches!(value, types::Shape::Circle(_));
+            let json = serde_json::to_value(&value).expect("serialize");
+            let back: types::Shape = serde_json::from_value(json).expect("deserialize");
+            prop_assert_eq!(was_circle, matches!(back, types::Shape::Circle(_)));
+        }
     }
 }
 "####;
@@ -2194,9 +2456,8 @@ paths:
           schema: { type: string }
       responses:
         "204": { description: No Content }
-  # Required parameters reserve their natural identifiers before generator-owned bindings are
-  # allocated. This compile-verifies collisions with every request-building local plus the fixed
-  # optional-params and request-body arguments; `/files` above pins the wire behavior.
+  # Parameters named like the locals `send` builds the request in. This compile-verifies that none
+  # shadows another; `/files` above pins the wire behavior.
   /binding-collisions:
     get:
       operationId: bindingCollisions
@@ -2222,10 +2483,22 @@ paths:
           schema: { type: string }
       responses:
         "204": { description: No Content }
-  /signature-binding-collisions:
+  # Parameters named like the request's private fields and its `body` setter, and two that share
+  # a name in different locations.
+  /signature-binding-collisions/{client}:
     post:
       operationId: signatureBindingCollisions
       parameters:
+        - name: client
+          in: path
+          required: true
+          schema: { type: string }
+        - name: client
+          in: query
+          schema: { type: string }
+        - name: client
+          in: header
+          schema: { type: string }
         - name: body
           in: query
           required: true
@@ -2306,8 +2579,8 @@ paths:
             type: integer
             default: 1
         # Optional nullable query param (Issue #6): `type: [integer, "null"]` lowers to a nullable
-        # `Ty`, which `ty_tokens` renders as `Option<i64>`. The params struct must NOT wrap it again
-        # (`Option<Option<i64>>` would not serialize — `Option<i64>: !Display`).
+        # `Ty`, which `ty_tokens` renders as `Option<i64>`. Its setter takes a bare `i64` as well as
+        # an `Option`, and an unset one is not sent.
         - name: filter
           in: query
           schema:
@@ -3741,17 +4014,18 @@ fn dates_are_rfc3339_on_the_wire_in_both_directions() {
     let day = dates_client::Date(
         time::Date::from_calendar_date(2023, time::Month::November, 14).unwrap(),
     );
-    let event = dates_client::types::Event {
-        at,
-        day,
-        additional: Default::default(),
-    };
+    let event = dates_client::types::Event::builder()
+        .at(at)
+        .day(day)
+        .build()
+        .unwrap();
 
-    let params = dates_client::CreateEventParams::default()
-        .since(at)
-        .on(day);
     let response = client
-        .create_event(Some(params), &event)
+        .create_event()
+        .since(at)
+        .on(day)
+        .body(&event)
+        .send()
         .expect("create_event round-trips");
 
     // Decoding: an offset and a subsecond survive the round trip as the server wrote them.
@@ -3854,7 +4128,7 @@ fn the_unoverridden_operation_still_uses_the_client_base_url() {
     let client = servers_client::BlockingClient::new(&base).unwrap();
 
     // Goes to the client's base URL.
-    client.list_pets().expect("list_pets round-trips");
+    client.list_pets().send().expect("list_pets round-trips");
     let seen = base_server.join().unwrap();
     assert!(
         seen.starts_with("GET /pets "),
@@ -3863,7 +4137,7 @@ fn the_unoverridden_operation_still_uses_the_client_base_url() {
 
     // Goes to the override host, which lives in the *parent* test process; reaching it at all is
     // the proof, since this process never bound that port.
-    client.upload_item().expect("upload_item round-trips");
+    client.upload_item().send().expect("upload_item round-trips");
 }
 "##,
     )
@@ -3969,13 +4243,13 @@ fn rfc6570_multipart_parts_are_not_percent_encoded() {
 
     let base = format!("http://{addr}");
     let client = multipart_client::BlockingClient::new(&base).unwrap();
-    let body = multipart_client::types::RequestBody {
-        tags: vec!["blue".into(), "black".into()],
-        paths: vec!["a/b".into(), "c".into()],
-        names: vec!["ada".into(), "grace".into()],
-        additional: Default::default(),
-    };
-    client.upload(&body).expect("upload round-trips");
+    let body = multipart_client::types::RequestBody::builder()
+        .tags(vec!["blue".into(), "black".into()])
+        .paths(vec!["a/b".into(), "c".into()])
+        .names(vec!["ada".into(), "grace".into()])
+        .build()
+        .unwrap();
+    client.upload().body(&body).send().expect("upload round-trips");
 
     let request = server.join().unwrap();
 
@@ -4128,13 +4402,12 @@ fn boundary_header_and_body_are_preserved() {
 
     let client = related_client::BlockingClient::new(&format!("http://{addr}")).unwrap();
     client
-        .upload_attachment(
-            "pho_prj_test".to_owned(),
-            expected_body.len().to_string(),
-            "multipart/related; boundary=photon-boundary".to_owned(),
-            "attachment-attempt-1".to_owned(),
-            &expected_body,
-        )
+        .upload_attachment("pho_prj_test".to_owned())
+        .content_length(expected_body.len().to_string())
+        .content_type("multipart/related; boundary=photon-boundary".to_owned())
+        .idempotency_key("attachment-attempt-1".to_owned())
+        .body(&expected_body)
+        .send()
         .unwrap();
     server.join().unwrap();
 }
@@ -4311,14 +4584,14 @@ fn all_bodyless_alternates_are_unit_variants() {
     ]);
     let client = BlockingClient::new(&base).unwrap();
 
-    let scheduled = client.delete_secret("s1".to_owned()).expect("202 is a documented success");
+    let scheduled = client.delete_secret("s1".to_owned()).send().expect("202 is a documented success");
     assert_eq!(scheduled.status().as_u16(), 202);
     // Documented headers stay reachable beside the variant.
     let headers = DeleteSecretStatus202Headers::from_response(&scheduled).unwrap();
     assert_eq!(headers.retry_after, Some(30));
     assert!(matches!(scheduled.into_inner(), DeleteSecretResponse::Status202));
 
-    let revoked = client.delete_secret("s1".to_owned()).expect("204 is a documented success");
+    let revoked = client.delete_secret("s1".to_owned()).send().expect("204 is a documented success");
     assert!(matches!(revoked.into_inner(), DeleteSecretResponse::Status204));
     server.join().unwrap();
 }
@@ -4331,11 +4604,11 @@ fn a_bodyless_sibling_of_a_bodied_success_is_not_decoded() {
     ]);
     let client = BlockingClient::new(&base).unwrap();
 
-    match client.get_item("a".to_owned()).expect("200 round-trips").into_inner() {
+    match client.get_item("a".to_owned()).send().expect("200 round-trips").into_inner() {
         GetItemResponse::Status200(item) => assert_eq!(item.id, "a"),
         other => panic!("expected Status200, got {other:?}"),
     }
-    let empty = client.get_item("a".to_owned()).expect("an empty 204 is a documented success");
+    let empty = client.get_item("a".to_owned()).send().expect("an empty 204 is a documented success");
     assert!(matches!(empty.into_inner(), GetItemResponse::Status204));
     server.join().unwrap();
 }
@@ -4357,9 +4630,12 @@ fn a_bodyless_sibling_of_a_bodied_success_is_not_decoded() {
 /// Every documented error status is a typed `Error::Api` outcome, with or without a body. Before
 /// the fix a bodyless `400` beside one bodied `503` collapsed the error type to the `503` body (the
 /// `400` became `UnexpectedStatus`), and an operation whose only error was a bodyless `400` got an
-/// uninhabited error type. A builder setter named after a trait method (`default`, `clone`) or a
-/// server struct's own method (`url`) gets a trailing underscore; before the fix
-/// `…Params::default()` resolved to the setter and did not compile.
+/// uninhabited error type. A server setter named after a trait method (`default`, `clone`) or the
+/// server struct's own method (`url`) gets a trailing underscore, so `Server::default()` is never
+/// the setter. A request setter keeps the parameter's name, because a request is never made or
+/// copied through those traits; only `body`, `send` and a `with_` prefix are kept from parameters.
+/// An operation named `build` keeps the runtime's `BuildError` reachable, and a model named
+/// `Default` leaves the trait to the others.
 #[test]
 fn bodyless_error_statuses_are_api_errors_and_setters_do_not_shadow_trait_methods() {
     let temp = tempfile::tempdir().unwrap();
@@ -4409,8 +4685,35 @@ paths:
         - { name: default, in: query, schema: { type: boolean } }
         - { name: clone, in: query, schema: { type: string } }
         - { name: pageSize, in: query, schema: { type: integer } }
+        - { name: body, in: query, schema: { type: string } }
+        - { name: send, in: query, schema: { type: string } }
+        - { name: with_total, in: query, schema: { type: boolean } }
       responses:
         "204": { description: Listed. }
+  /lists/a:
+    get:
+      operationId: list_2
+      responses: { "200": { description: Listed. }, "202": { description: Later. } }
+  /lists/b:
+    get:
+      operationId: list2
+      responses: { "200": { description: Listed. }, "202": { description: Later. } }
+  /builds:
+    post:
+      operationId: build
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Default" }
+      responses:
+        "204": { description: Built. }
+components:
+  schemas:
+    Default:
+      type: object
+      required: [name]
+      properties: { name: { type: string } }
 "##,
     )
     .unwrap();
@@ -4427,7 +4730,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 
 use errors_client::{
-    servers::Server, BlockingClient, DeviceAuthorizeError, Error, ListProfilesParams, LogoutError,
+    servers::Server, types, BlockingClient, BuildError, DeviceAuthorizeError, Error, LogoutError,
 };
 
 /// Serve each canned response to one connection, in order, returning each request line.
@@ -4462,14 +4765,14 @@ fn every_documented_error_status_is_an_api_error() {
     ]);
     let client = BlockingClient::new(&base).unwrap();
 
-    match client.device_authorize().unwrap_err() {
+    match client.device_authorize().send().unwrap_err() {
         Error::Api(value) => {
             assert_eq!(value.status().as_u16(), 400);
             assert!(matches!(value.into_inner(), DeviceAuthorizeError::Status400));
         }
         other => panic!("expected Api, got {other:?}"),
     }
-    match client.device_authorize().unwrap_err() {
+    match client.device_authorize().send().unwrap_err() {
         Error::Api(value) => match value.into_inner() {
             DeviceAuthorizeError::Status503(body) => assert_eq!(body.title, "down"),
             other => panic!("expected Status503, got {other:?}"),
@@ -4477,38 +4780,53 @@ fn every_documented_error_status_is_an_api_error() {
         other => panic!("expected Api, got {other:?}"),
     }
     // An operation whose only documented error has no body still types it.
-    match client.logout().unwrap_err() {
+    match client.logout().send().unwrap_err() {
         Error::Api(value) => assert!(matches!(value.into_inner(), LogoutError::Status400)),
         other => panic!("expected Api, got {other:?}"),
     }
     // An undocumented status stays UnexpectedStatus.
     assert!(matches!(
-        client.logout().unwrap_err(),
+        client.logout().send().unwrap_err(),
         Error::UnexpectedStatus { .. }
     ));
     server.join().unwrap();
 }
 
 #[test]
-fn setters_named_after_trait_methods_get_a_trailing_underscore() {
+fn an_operation_and_a_model_may_be_named_after_what_the_client_uses() {
+    let (base, server) = serve(&[b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]);
+    let client = BlockingClient::new(&base).unwrap();
+    let unnamed: BuildError = types::Default::builder().build().unwrap_err();
+    assert_eq!(unnamed.field(), "name");
+    let body = types::Default::builder().name("site".to_owned()).build().unwrap();
+    client.build().body(&body).send().unwrap();
+    assert_eq!(server.join().unwrap()[0], "POST /builds HTTP/1.1");
+}
+
+#[test]
+fn only_a_setter_that_would_shadow_a_needed_method_gets_a_trailing_underscore() {
     // `Default::default`, `Clone::clone` and the server struct's `new`/`url` stay callable.
-    let params = ListProfilesParams::default()
-        .default_(true)
-        .clone_("a".to_owned())
-        .page_size(5);
-    let copy = params.clone();
-    assert_eq!(copy.default, Some(true));
-    assert_eq!(copy.clone, Some("a".to_owned()));
-    assert_eq!(
-        Server::new().url_("eu").default_("v2").url(),
-        "https://eu.example.com/v2"
-    );
+    let server = Server::new().url_("eu").default_("v2");
+    assert_eq!(server.clone().url(), "https://eu.example.com/v2");
+    assert_eq!(Server::default().url(), "https://api.example.com/v1");
 
     let (base, server) = serve(&[b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]);
     let client = BlockingClient::new(&base).unwrap();
-    client.list_profiles(Some(params)).unwrap();
+    client
+        .list_profiles()
+        .default(true)
+        .clone("a".to_owned())
+        .page_size(5)
+        .body_("b".to_owned())
+        .send_("s".to_owned())
+        .with_total_(true)
+        .send()
+        .unwrap();
     let lines = server.join().unwrap();
-    assert_eq!(lines[0], "GET /profiles?default=true&clone=a&pageSize=5 HTTP/1.1");
+    assert_eq!(
+        lines[0],
+        "GET /profiles?default=true&clone=a&pageSize=5&body=b&send=s&with_total=true HTTP/1.1"
+    );
 }
 "##,
     )

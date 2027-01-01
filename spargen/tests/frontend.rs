@@ -973,7 +973,10 @@ paths:
         "{report:#?}"
     );
     assert!(!has_code(&report, Code::InvalidInput), "{report:#?}");
-    assert!(code.contains("pub q: Option<types::Q>"), "{code}");
+    assert!(
+        code.contains("pub fn q(mut self, value: types::Q)"),
+        "{code}"
+    );
     assert!(code.contains("serialize_form"), "{code}");
     assert!(code.contains("build_url_with_query_string"), "{code}");
 }
@@ -1577,7 +1580,11 @@ paths:
 "##;
     let (report, code) = generate_with_code(spec);
     assert_ne!(report.outcome, Outcome::Rejected, "{report:#?}");
-    assert_eq!(code.matches("pub limit:").count(), 1, "{code}");
+    assert_eq!(code.matches("pub fn limit(").count(), 1, "{code}");
+    assert!(
+        code.contains("pub fn limit(mut self, value: String)"),
+        "{code}"
+    );
 }
 
 #[test]
@@ -2959,9 +2966,14 @@ paths:
         !has_code(&report, Code::DeclarationHasNoEffect),
         "the dynamic Content-Type boundary must not be discarded: {report:#?}"
     );
-    assert!(code.contains("content_type: String"), "{code}");
     assert!(
-        code.contains(".header(\n                \"content-type\""),
+        code.contains("pub fn content_type(mut self, value: String)"),
+        "{code}"
+    );
+    let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains(".header( \"content-type\""), "{code}");
+    assert!(
+        code.contains("///Set the required `content-type` header parameter."),
         "{code}"
     );
     assert!(
@@ -4779,7 +4791,7 @@ paths:
     assert_ne!(report.outcome, Outcome::Rejected, "{report:#?}");
     // No override: the client's base URL stands.
     assert!(
-        code.contains("build_url_on(&self.core, None, &path, &query)"),
+        code.contains("build_url_on(core, None, &path, &query)"),
         "an operation without an override must pass no server: {code}"
     );
     // A path-item override applies to every operation on that path.
@@ -5495,8 +5507,14 @@ paths:
 "##,
     );
     assert_eq!(report.outcome, Outcome::Generated, "{report:#?}");
-    assert!(code.contains("group_by: String"), "{code}");
-    assert!(code.contains("pub interval: Option<String>"), "{code}");
+    assert!(
+        code.contains("pub fn group_by(mut self, value: String)"),
+        "{code}"
+    );
+    assert!(
+        code.contains("pub fn interval(mut self, value: String)"),
+        "{code}"
+    );
     assert!(code.contains("must be the constant"), "{code}");
     assert!(!code.contains("pub enum GroupBy"), "{code}");
     assert!(!code.contains("pub enum Interval"), "{code}");

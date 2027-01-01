@@ -72,8 +72,8 @@ pub struct RequestBody {
     pub content_type: String,
     /// The body's type, or `None` for an untyped/byte body.
     pub ty: Option<Ty>,
-    /// Whether the body is `required`. A required body is a plain argument; an optional one is
-    /// passed as `Option<&T>` and omitted from the request when absent.
+    /// Whether the body is `required`. `send` refuses a request whose required body was not set, and
+    /// leaves an optional one out.
     pub required: bool,
     /// Per-property wire encoding for a form or multipart body. Always fully resolved — one entry
     /// per body property, in field order — so the runtime never has to infer a default.
