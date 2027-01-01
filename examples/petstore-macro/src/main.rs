@@ -40,31 +40,38 @@ async fn main() {
         .with_credential("bearerAuth", Credential::Bearer(SecretString::from(TOKEN)));
 
     // A typed list response.
-    let pets = client.list_pets(None).await.expect("list_pets");
+    let pets = client.list_pets().send().await.expect("list_pets");
     assert_eq!(pets.status(), 200);
     let pets = pets.into_inner();
     assert_eq!(pets.len(), 1);
     println!("listed {} pet(s): {}", pets.len(), pets[0].name);
 
     // A typed JSON body in, a typed model out.
+    let new_pet = types::NewPet::builder()
+        .name("Bella".to_owned())
+        .tag("dog".to_owned())
+        .build()
+        .expect("every required field is set");
     let created = client
-        .create_pet(&types::NewPet {
-            name: "Bella".to_owned(),
-            tag: Some("dog".to_owned()),
-            additional: Default::default(),
-        })
+        .create_pet()
+        .body(&new_pet)
+        .send()
         .await
         .expect("create_pet");
     assert_eq!(created.status(), 201);
     println!("created pet #{}", created.into_inner().id);
 
     // Fetch by path parameter.
-    let pet = client.get_pet("1".to_owned()).await.expect("get_pet");
+    let pet = client
+        .get_pet("1".to_owned())
+        .send()
+        .await
+        .expect("get_pet");
     assert_eq!(pet.into_inner().status, types::Status::Available);
     println!("fetched pet #1");
 
     // A documented 404 arrives as the operation's typed error body — no silent degradation.
-    match client.get_pet("999".to_owned()).await {
+    match client.get_pet("999".to_owned()).send().await {
         Err(Error::Api(response)) => {
             assert_eq!(response.status(), 404);
             println!("typed 404: {}", response.into_inner().message);

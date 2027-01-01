@@ -70,10 +70,15 @@ the version it emits, and the idioms spargen handles.
 
 - `Client::new(base_url)` / `Client::with_client(reqwest::Client, base_url)` — the injected
   client is the extension point for TLS choice, proxies, middleware, and timeouts.
-- One `async` method per operation: required parameters positional, optional parameters in a
-  per-operation `…Params` struct deriving `Default`, `Result<ResponseValue<T>, Error<E>>` out.
+- One method per operation, taking its path parameters and returning a request: a setter per other
+  parameter and for the body, then `send().await` for a `Result<ResponseValue<T>, Error<E>>`.
   With `named_path_params` on, an operation with two or more path parameters takes them by name
   in a per-operation `…Path` struct instead, so their order cannot be swapped.
+- `types::Model::builder()` for every model a request carries: a setter per field, then `build()`.
+- A change the API may make without breaking its clients leaves the calls written against the
+  generated client compiling: a parameter, body or field that is added as optional or stops being
+  required, or a field added to a response. A required value left unset is refused by name before
+  anything is sent (see [Request builders](docs/support-matrix.md#request-builders)).
 - `Client::with_credential(scheme, credential)` registers static secrets (via
   [`secrecy`](https://docs.rs/secrecy)) or async token providers; operation `security`
   requirements pick the first satisfiable alternative and attach bearer/basic/apiKey credentials.

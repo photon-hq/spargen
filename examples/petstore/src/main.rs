@@ -45,8 +45,11 @@ impl RetryPolicy for ExponentialBackoff {
         outcome: &RetryOutcome<'_>,
     ) -> Option<Pin<Box<dyn Future<Output = ()> + Send + 'a>>> {
         if attempt < self.max_retries && outcome.is_transient() {
-            let wait =
-                exponential_backoff(attempt, Duration::from_millis(10), Duration::from_millis(200));
+            let wait = exponential_backoff(
+                attempt,
+                Duration::from_millis(10),
+                Duration::from_millis(200),
+            );
             Some(Box::pin(tokio::time::sleep(wait)))
         } else {
             None
@@ -76,20 +79,19 @@ async fn main() {
         "http://example.test:8443"
     );
 
-    // List with query + header parameters, built via the fluent optional-param setters. `filter` is
-    // a `deepObject`, so each member travels as its own `filter[member]=value` pair.
+    // List with query + header parameters, each set on the request. `filter` is a `deepObject`, so
+    // each member travels as its own `filter[member]=value` pair.
+    let filter = types::PetFilter::builder()
+        .name("Rex".to_owned())
+        .build()
+        .expect("every required field is set");
     let pets = client
-        .list_pets(Some(
-            petstore::ListPetsParams::default()
-                .limit(10)
-                .status(types::Status::Available)
-                .x_request_id("example-1".to_owned())
-                .filter(types::PetFilter {
-                    name: Some("Rex".to_owned()),
-                    tag: None,
-                    additional: Default::default(),
-                }),
-        ))
+        .list_pets()
+        .limit(10)
+        .status(types::Status::Available)
+        .x_request_id("example-1".to_owned())
+        .filter(filter)
+        .send()
         .await
         .expect("list_pets");
     assert_eq!(pets.status(), 200);
@@ -107,25 +109,40 @@ async fn main() {
     );
 
     // Create with a typed JSON body.
+    let new_pet = types::NewPet::builder()
+        .name("Bella".to_owned())
+        .tag("dog".to_owned())
+        .build()
+        .expect("every required field is set");
     let created = client
-        .create_pet(&types::NewPet {
-            name: "Bella".to_owned(),
-            tag: Some("dog".to_owned()),
-            additional: Default::default(),
-        })
+        .create_pet()
+        .body(&new_pet)
+        .send()
         .await
         .expect("create_pet");
     assert_eq!(created.status(), 201);
     let created = created.into_inner();
     println!("created pet #{} ({})", created.id, created.name);
 
+    // A required value that was not set is refused by name, before anything is sent.
+    let unnamed = types::NewPet::builder().build().unwrap_err();
+    assert_eq!(unnamed.field(), "name");
+    match client.create_pet().send().await {
+        Err(Error::RequestConstruction(error)) => println!("unset body rejected: {error}"),
+        other => panic!("expected a request-construction error, got {other:?}"),
+    }
+
     // Fetch by path parameter.
-    let pet = client.get_pet("1".to_owned()).await.expect("get_pet");
+    let pet = client
+        .get_pet("1".to_owned())
+        .send()
+        .await
+        .expect("get_pet");
     assert_eq!(pet.into_inner().status, types::Status::Available);
     println!("fetched pet #1");
 
     // A documented 404 arrives as the operation's typed error body.
-    match client.get_pet("999".to_owned()).await {
+    match client.get_pet("999".to_owned()).send().await {
         Err(Error::Api(response)) => {
             assert_eq!(response.status(), 404);
             println!("typed 404: {}", response.into_inner().message);
@@ -135,7 +152,7 @@ async fn main() {
 
     // A documented status whose body is not the documented shape (here a proxy's plain-text page)
     // is a decode error that still carries the status and headers, so the request ID survives.
-    match client.get_pet("proxied".to_owned()).await {
+    match client.get_pet("proxied".to_owned()).send().await {
         Err(Error::Decode {
             status, headers, ..
         }) => {
@@ -149,32 +166,37 @@ async fn main() {
     // A multipart body with an Encoding Object: each part is sent with the Content-Type the spec
     // declares for it — `image/png` for the binary photo, `application/json` for the metadata
     // object — rather than one blanket type for the whole form.
+    let meta = types::PhotoMeta::builder()
+        .caption("Rex at the park".to_owned())
+        .width(1024)
+        .build()
+        .expect("every required field is set");
+    let upload = types::RequestBody::builder()
+        .photo(bytes::Bytes::from_static(b"\x89PNG\r\n\x1a\n"))
+        .meta(meta)
+        .build()
+        .expect("every required field is set");
     let stored = client
-        .upload_photo(
-            "1".to_owned(),
-            &types::RequestBody {
-                photo: bytes::Bytes::from_static(b"\x89PNG\r\n\x1a\n"),
-                meta: types::PhotoMeta {
-                    caption: "Rex at the park".to_owned(),
-                    width: Some(1024),
-                    additional: Default::default(),
-                },
-                additional: Default::default(),
-            },
-        )
+        .upload_photo("1".to_owned())
+        .body(&upload)
+        .send()
         .await
         .expect("upload_photo");
     assert_eq!(stored.status(), 204);
     println!("uploaded a photo with typed multipart part Content-Types");
 
     // 204 maps to a unit body.
-    let deleted = client.delete_pet("1".to_owned()).await.expect("delete_pet");
+    let deleted = client
+        .delete_pet("1".to_owned())
+        .send()
+        .await
+        .expect("delete_pet");
     assert_eq!(deleted.status(), 204);
     println!("deleted pet #1");
 
     // A missing credential fails before anything is sent — never a silent 401.
     let unauthenticated = Client::new(&base_url).unwrap();
-    match unauthenticated.get_pet("1".to_owned()).await {
+    match unauthenticated.get_pet("1".to_owned()).send().await {
         Err(Error::RequestConstruction(error)) => {
             println!("missing credential rejected up front: {error}");
         }
@@ -185,7 +207,7 @@ async fn main() {
     let wrong = Client::new(&base_url)
         .unwrap()
         .with_credential("bearerAuth", Credential::Bearer(SecretString::from("nope")));
-    match wrong.get_pet("1".to_owned()).await {
+    match wrong.get_pet("1".to_owned()).send().await {
         Err(error @ Error::UnexpectedStatus { status, .. }) if status == 401 => {
             assert!(!error.is_transient());
             println!("undocumented 401 preserved for forensics");
@@ -206,6 +228,7 @@ async fn main() {
         .with_credential("bearerAuth", Credential::Bearer(SecretString::from(TOKEN)));
     let recovered = retrying
         .get_pet("flaky".to_owned())
+        .send()
         .await
         .expect("retry recovers from the transient 503");
     assert_eq!(recovered.status(), 200);
@@ -275,7 +298,10 @@ fn handle(mut stream: TcpStream) {
     let mut extra_headers = String::new();
 
     let (status, response_body) = if authorization != format!("Bearer {TOKEN}") {
-        ("401 Unauthorized", r#"{"message":"unauthorized"}"#.to_owned())
+        (
+            "401 Unauthorized",
+            r#"{"message":"unauthorized"}"#.to_owned(),
+        )
     } else {
         match (method, path) {
             ("GET", "/pets") => {

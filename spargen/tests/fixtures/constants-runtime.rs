@@ -119,9 +119,12 @@ mod constant_tests {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
         let client = super::Client::new("http://127.0.0.1:9").unwrap();
-        let params = super::ListActivePetsParams::default().interval("minute".to_owned());
-        for (group_by, params) in [("week", None), ("day", Some(params))] {
-            let mut call = Box::pin(client.list_active_pets(group_by.to_owned(), params));
+        let request = || client.list_active_pets();
+        for request in [
+            request().group_by("week".to_owned()),
+            request().group_by("day".to_owned()).interval("minute".to_owned()),
+        ] {
+            let mut call = std::pin::pin!(request.send());
             let mut context = Context::from_waker(Waker::noop());
             match call.as_mut().poll(&mut context) {
                 Poll::Ready(Err(error)) => {
@@ -151,19 +154,21 @@ mod constant_tests {
         use std::future::Future;
         use std::sync::Arc;
         use std::task::{Context, Poll, Waker};
-        let params = super::ListActivePetsParams::default;
-        for (params, sent) in [
-            (params(), Some("groupBy=day")),
+        type Setters = fn(super::ListActivePetsBuilder<'_>) -> super::ListActivePetsBuilder<'_>;
+        let cases: [(Setters, Option<&str>); 4] = [
+            (|request| request, Some("groupBy=day")),
             (
-                params().unit("seconds".to_owned()).zone("utc".to_owned()),
+                |request| request.unit("seconds".to_owned()).zone("utc".to_owned()),
                 Some("groupBy=day&unit=seconds&zone=utc"),
             ),
-            (params().unit("minutes".to_owned()), None),
-            (params().zone("local".to_owned()), None),
-        ] {
+            (|request| request.unit("minutes".to_owned()), None),
+            (|request| request.zone("local".to_owned()), None),
+        ];
+        for (set, sent) in cases {
             let backend = Arc::new(CaptureQuery::default());
             let client = super::Client::with_backend(backend.clone(), "https://example.test").unwrap();
-            let mut call = std::pin::pin!(client.list_active_pets("day".to_owned(), Some(params)));
+            let request = set(client.list_active_pets().group_by("day".to_owned()));
+            let mut call = std::pin::pin!(request.send());
             let polled = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
             match sent {
                 Some(query) => {

@@ -23,7 +23,7 @@ schema are rejected as `E004`; they do not produce untyped placeholder models.
 | Parameters | **Every RFC 6570 style the specification defines**: `simple`, `matrix`, and `label` in path; `form`, `spaceDelimited`, `pipeDelimited`, and `deepObject` in query; `form` and 3.2 `cookie` in cookie; `simple` in header — each with scalar/array/object serialization and `explode` defaults/overrides. `allowReserved: true` sends reserved characters unencoded; everywhere else delimiters are emitted literally and every data byte is percent-encoded, so a joining `,` stays distinguishable from a `,` inside a value. Path values are encoded, so no value can change the route it is spliced into. JSON content params; one 3.2 `in: querystring` parameter encoded as JSON or `application/x-www-form-urlencoded`; a parameter `default` is documented in rustdoc (never serde-wired) | examples are documentation-only; `allowReserved` on a parameter that is never encoded — `in: header`, or `style: cookie` — and the deprecated `allowEmptyValue` are acknowledged as having no effect (`W011`) | a style not permitted for the parameter's location; `spaceDelimited`/`pipeDelimited` with `explode: true`, which the specification's own table leaves undefined; nested arrays or objects inside a `simple`/`form` value; a `querystring` parameter without exactly one JSON or form-urlencoded content entry with a schema, or with a non-object form-urlencoded schema (`E010`); duplicate parameter identities, path-template mismatches, duplicate whole-query-string parameters, mixing `query` and `querystring`, or a style/location pairing the official schema forbids (`E011`) |
 | Responses | single success status typed (`()` when bodyless); two or more documented success statuses, bodied or bodyless (e.g. `202` beside `204`), → a per-operation `{Method}Response` enum, except that a lone streaming or XML success body stays typed as the single body; a documented bodyless `304 Not Modified` is decoded with the success statuses (a unit `Status304` variant of that enum), not as an error, except beside a lone streaming or XML success body; a single documented error status with a body → that body type; any other documented error statuses (two or more, or one without a body) → a `{Method}Error` enum, so every documented error status is `Error::Api`; enums carry one uniformly boxed variant per bodied status (`Status200`/`Status2xx`/`Default`) and a unit variant per bodyless status, decoded by dispatching on the HTTP status (exact before range before `default`) — no `serde(untagged)`, no `serde_json::Value`; no documented error status → an uninhabited error type; undocumented statuses are surfaced as `UnexpectedStatus`; **documented response headers** become a per-(operation, status) struct with `from_headers`/`from_response`, read as an explicit second step so a malformed header can never turn a successful call into a failure (raw headers stay on `ResponseValue`); a documented `Set-Cookie` is a list of its per-line values, never comma-joined — RFC 9110 §5.3 exempts it from the field-list rule and its values carry unescaped commas; 3.2 response `summary`/optional `description` become rustdoc | a documented `Content-Type` response header, which the specification says SHALL be ignored (`W011`) | - |
 | Security | `http` bearer/basic and `apiKey` (header/query/cookie) attach registered credentials per operation `security` (first satisfiable alternative; a missing credential is a request-construction error); `oauth2`/`openIdConnect`, including 3.2 metadata/device-flow descriptions, accept a caller-supplied token attached as bearer; a `$ref`-valued security scheme is resolved; scheme documentation (`bearerFormat`, flows, `openIdConnectUrl`, deprecation) becomes rustdoc on credential registration; a 3.2 Security Requirement URI resolves with component-name precedence | `mutualTLS` is always satisfiable and attaches nothing — the transport's client certificate satisfies it (`W011`) | a requirement naming an undeclared scheme, or an `http` scheme other than `bearer`/`basic`, reported where it is declared rather than only where it is used (`E012`) |
-| Document | servers lowered **with their variables**, generating a typed builder per templated server (an `enum` variable becomes a Rust enum, so an illegal value is unconstructible) plus `Client::with_default_server`; path-item and operation `servers` overrides are honored, sending just those operations to another base URL (absolute overrides replace the client's base, relative ones are joined onto it) with each server variable at its declared default — the choice is per call, so unlike the document's `servers` an override gets no typed builder; Path Item `$ref` is resolved, including across files; `requestBody.required` drives `&T` vs `Option<&T>` in the generated signature; Reference Object `summary`/`description` override the target's docs; 3.2 `$self` establishes canonical root identity for reference resolution; `QUERY` and every valid `additionalOperations` method generate client methods; Info `summary`/`contact`/`license`/`externalDocs`, Server `name`, path-item `summary`/`description`, operation tags, response metadata, and tag `summary`/`parent`/`kind` become rustdoc; tag parent integrity, unique `operationId`, parameter identity, and path-template integrity are checked | `webhooks`, operation `callbacks`, and response `links` acknowledged (`W002`), no code emitted; a `servers` entry past the first on a path item or operation, where the specification defines no client selection rule (`W011`) | malformed JSON/YAML or a structure rejected by the version-specific official OpenAPI schema, duplicate operation IDs, invalid tag hierarchies, semantic parameter/path conflicts, or a repeated path-template expression or server variable (`E011`); an object/mapping that declares the same key twice (`E022`); a Path Item `$ref` declared beside structural siblings, which the specification leaves *undefined* (`E016`) |
+| Document | servers lowered **with their variables**, generating a typed builder per templated server (an `enum` variable becomes a Rust enum, so an illegal value is unconstructible) plus `Client::with_default_server`; path-item and operation `servers` overrides are honored, sending just those operations to another base URL (absolute overrides replace the client's base, relative ones are joined onto it) with each server variable at its declared default — the choice is per call, so unlike the document's `servers` an override gets no typed builder; Path Item `$ref` is resolved, including across files; `requestBody.required` decides whether `send` refuses a request whose `body` was not set; Reference Object `summary`/`description` override the target's docs; 3.2 `$self` establishes canonical root identity for reference resolution; `QUERY` and every valid `additionalOperations` method generate client methods; Info `summary`/`contact`/`license`/`externalDocs`, Server `name`, path-item `summary`/`description`, operation tags, response metadata, and tag `summary`/`parent`/`kind` become rustdoc; tag parent integrity, unique `operationId`, parameter identity, and path-template integrity are checked | `webhooks`, operation `callbacks`, and response `links` acknowledged (`W002`), no code emitted; a `servers` entry past the first on a path item or operation, where the specification defines no client selection rule (`W011`) | malformed JSON/YAML or a structure rejected by the version-specific official OpenAPI schema, duplicate operation IDs, invalid tag hierarchies, semantic parameter/path conflicts, or a repeated path-template expression or server variable (`E011`); an object/mapping that declares the same key twice (`E022`); a Path Item `$ref` declared beside structural siblings, which the specification leaves *undefined* (`E016`) |
 | Build cache | Build-time generation fingerprints the generator, complete transitive local/vendored input set, lock file, and config under Cargo's `OUT_DIR`; fingerprint labels are checkout-location- and path-separator-independent; missing, stale, or manually edited output is regenerated | - | - |
 | Runtime dependencies | After lowering, build-script and proc-macro generation derive the crates/features referenced by that API and audit the consumer manifest before emitting code; `spargen deps <spec>` prints that exact `[dependencies]` block up front, from the same table the audit reads. Core floors are `bytes 1.12.1`, `reqwest 0.12.28` (default features off), `secrecy 0.10.3`, `serde 1.0.229` (`derive`), and `serde_json 1.0.151`. `serde 1.0.229` is the declared floor; it was yanked for a rust-version metadata fix in 1.0.230, so the minimal-versions test resolves it to 1.0.230. Conditional floors/features are `futures-core 0.3.32` plus `reqwest/stream` for sequential responses, `quick-xml 0.41.0/serialize` for XML, `uuid 1.24.0/serde` and `time 0.3.55/formatting,parsing` only for enabled mappings actually present, `reqwest/json` only for JSON requests, `reqwest/multipart` only for multipart requests, `bytes/serde` only for serialized aggregates containing bytes, and native optional `tokio 1.53.1/rt` only when the consumer declares `blocking`. Higher compatible caret floors are allowed; unrelated dependencies and features are ignored. Cargo resolves the accepted declaration and rustc proves the selected versions compile the emitted API | Generation outside a build script cannot emit rebuild triggers or find a manifest to audit, and says so (`W013`, or `W012` when only the manifest is missing) unless the caller declares `CargoIntegration::Off` | Cargo integration declared `Required` but unavailable (`E024`); a missing dependency/feature, a requirement admitting a version below the tested floor or crossing the next breaking line, reqwest defaults enabled, a renamed runtime crate, or invalid `blocking` wiring (`E023`) |
 | Compatibility | exact omit rules for paths, operations, components, pointers, file-local pointers | matched omissions (`W009`) | unmatched/invalid omit rules (`E019`), invalid post-omit document (`E020`) |
@@ -32,6 +32,71 @@ schema are rejected as `E004`; they do not produce untyped placeholder models.
 Generated output is freestanding Rust with embedded support code and no `spargen` runtime
 dependency. It compiles for native targets and `wasm32-unknown-unknown` (browser `fetch`); see the
 **Targets** row for wasm limitations (no blocking client, non-incremental streaming).
+
+### Request builders
+
+A client method takes the operation's path parameters and returns a `…Builder`: one setter per query,
+header and cookie parameter, `body` when the operation has one, and `send`. `BlockingClient` returns
+the same builder with a `send` that waits. Nothing is sent until `send` is called. A request body
+that declares a media type without a schema, such as `application/octet-stream: {}`, has no Rust type:
+the builder has no `body`, and `send` sends none, even when the document requires one.
+
+```rust
+let pets = client.list_pets().limit(20).send().await?;
+
+let new_pet = types::NewPet::builder().name("Bella".to_owned()).build()?;
+client.create_pet().body(&new_pet).send().await?;
+```
+
+A model a request carries, from a parameter or a body, has `Model::builder()`: one setter per field,
+then `build`. A model that only responses carry has none. Generated models, and the response, error
+and union enums, are `#[non_exhaustive]`, so another crate builds a request model through its builder
+and a response model by deserializing it, and a `match` on an enum needs a `_` arm.
+
+A required value has a setter like any other. Left unset, `build` returns a `BuildError` and `send`
+an `Error::RequestConstruction`, each naming it, and nothing is sent. The exception is a required
+string constant written inline in a model that may not be `null`: it has one legal value, so its field
+is filled in and has no setter. A setter takes the value itself whether or not it is required, and a
+nullable one takes the value or an `Option` of it. `None` leaves an optional parameter out; for a model
+field it is `null` (see Request field presence).
+
+Code that builds and sends requests, and reads responses, therefore still compiles after the
+document:
+
+* adds an optional parameter, body or field;
+* stops requiring a parameter, a body, or a field of a model only requests carry;
+* lets a query, header or cookie parameter, or a field of a model only requests carry, be `null` (the
+  setter then accepts more than one type, so an argument that left its type to the compiler, such as
+  `"x".into()`, has to name it);
+* adds a value to a request enum that has several;
+* adds to a response: a field, a value to an enum that has several, a union member, a header, or a
+  status to an operation that already documents several of that kind (successes or errors).
+
+Some changes still break it:
+
+* **A second status where there was one.** The success or error type changes from that status's body
+  to an enum.
+* **A second value where an inline string enum or `const` had one.** Such a field or parameter is a
+  `String`, and becomes an enum. A required field that was filled in has to be set.
+* **A model field that stops being required, or may now be `null`,** for code that reads the field
+  back from a model it built: its type changes from `T` to `Option<T>`.
+* **A schema that starts to refer back to itself.** One field on the cycle becomes a `Box`, which code
+  that moves the value out of a response sees. Where the cycle passes through a tuple, one of its
+  elements does, and the setter takes the `Box` too.
+* **A new position that takes a name already in use.** An inline enum or object, an operation, a
+  parameter, a property or an enum value keeps the name its spelling gives only until one listed
+  before it has the same spelling. `strict_names` rejects a document in which two positions claim one
+  name (`E025`). Two names are the generator's own: a property called `additional` takes the setter of
+  an open model's undeclared members, and a response enum value called `unknown` the variant that
+  holds unlisted values.
+
+`spargen diff` reports each of these as major, except that a field which stops being required in a
+model only requests carry is minor. It also reports as major a parameter, body or field that becomes
+required or is added as required. That still compiles and is refused when it runs, with two
+exceptions. An added path parameter is another argument of the method or field of its `…Path` struct.
+A string constant that is filled in needs nothing from the caller when it is added, but one that
+becomes required loses its setter. A constant that stops being required is no longer filled in, so a
+caller that wants it sent has to set it; that is minor.
 
 ### Request field presence
 
@@ -44,9 +109,9 @@ A `default` never fills in an absent field.
 
 This applies through referenced/nested models, arrays, tuples, map values and unions, including
 models shared by requests and responses. Response-only models keep their existing representation.
-Regenerating changes the Rust construction API of optional nullable request fields from `Some(v)`
-to `Some(Some(v))`; use `Some(None)` to clear a JSON field. Multipart continues to omit null parts,
-as it has no generic JSON-null part representation; this change does not define a new form encoding.
+A builder's setter for such a field takes `value` or `Some(value)` to send the value and `None` to
+send `null`; leaving it out omits the property. Multipart continues to omit null parts, as it has no
+generic JSON-null part representation.
 
 ### Generated names
 
@@ -84,21 +149,20 @@ A single server with no variables and no 3.2 `name` generates only `servers::def
 single templated server's builder is `servers::Server`, and several unnamed servers remain
 `Server0`, `Server1`, ….
 
-A `…Params` or server builder setter is named after its field, except that a name that would
-shadow a method of a trait the builder implements (`default`, `clone`, `clone_from`, `clone_into`,
-`to_owned`, `from`, `into`, `try_from`, `try_into`, `fmt`, `serialize`, `borrow`, `borrow_mut`,
-`type_id`) or the server builder's own `new`/`url` gets a trailing underscore: the `default`
-query parameter's setter is `default_`, so `…Params::default()` still calls `Default::default`.
-The field keeps its name.
+A setter is named after its parameter or field. On a request, `body`, `send` and every name starting
+with `with_` get a trailing underscore instead (`send_`), on every operation, so adding a body or a
+request option never renames a parameter's setter. On a model builder `build`, `clone` and `default`
+do, which are methods of the builder itself. A server builder's setter avoids its own `new`/`url` and the methods of the traits the builder implements
+(`default`, `clone`, `clone_from`, `clone_into`, `to_owned`, `from`, `into`, `try_from`, `try_into`,
+`fmt`, `borrow`, `borrow_mut`, `type_id`) in the same way.
 
-Required parameters are positional method arguments in the order of the operation's `parameters`
+Path parameters are the client method's arguments, in the order of the operation's `parameters`
 list, which OpenAPI gives no meaning. With `named_path_params` on (`Spec::named_path_params(true)`
 or `named_path_params = true` in `spargen.toml`), an operation with two or more path parameters
 takes them in a `…Path` struct instead, one public field per parameter in URL template order and no
-`Default`, so reordering the list changes nothing and renaming a parameter fails to compile. The
-struct comes first, before the remaining required arguments; an operation with one path parameter
-keeps it positional. `GET /orgs/{orgId}/items/{itemId}` becomes
-`get_item(GetItemPath { org_id, item_id })`.
+`Default`, so reordering the list changes nothing and renaming a parameter fails to compile. An
+operation with one path parameter keeps it positional. `GET /orgs/{orgId}/items/{itemId}` becomes
+`get_item(GetItemPath { org_id, item_id }).send()`.
 
 When two positions produce the same Rust identifier in one scope, all but the first get a stable
 suffix hashed from their JSON Pointer. With `strict_names` on (`Spec::strict_names(true)` or

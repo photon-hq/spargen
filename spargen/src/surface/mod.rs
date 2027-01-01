@@ -26,16 +26,22 @@
 //!   carrying no consumer-facing structure beyond its scalar) → that scalar;
 //! * a nullable reference wraps the above in `Option<…>`.
 //!
-//! `boxed` is *not* rendered: boxing is an internal cycle-break artifact, not a surface distinction.
+//! A struct field's `boxed` is *not* rendered: boxing is an internal cycle-break artifact that setters
+//! hide. Only a field a caller reads from a response shows it, so a field carries it separately. A
+//! tuple shows its boxed elements everywhere, so they render as `Box<inner>`.
 //! Because nominal types render by name (never expanded in place), rendering always terminates, and
 //! each nominal type is compared once, as its own surface entry.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    Api, ErrorShape, Prim, ScalarRepr, ScalarValue, StatusSpec, SuccessShape, Ty, TypeKind,
+    AdditionalProps, Api, ErrorShape, ParamLoc, Prim, ScalarRepr, ScalarValue, StatusSpec,
+    SuccessShape, Ty, TypeKind,
 };
 use crate::name::Names;
+
+/// What the overflow field of a struct carries, in place of a property name.
+const UNDECLARED_MEMBERS: &str = "members the schema does not declare";
 
 /// The full consumer-visible surface of one generated client: its operations (client methods) and
 /// its public model types, each keyed by a stable identity so two surfaces can be diffed.
@@ -52,23 +58,69 @@ pub(crate) struct Surface {
 struct OpSurface {
     /// The generated Rust method identifier.
     method_name: String,
-    /// Parameters keyed by wire name (path/query/header/cookie alike).
-    params: BTreeMap<String, ParamSurface>,
-    /// The canonical request-body type, or `None` for a bodyless operation. A present body is a
-    /// required `&T` argument in the generated signature (the IR does not model an optional body).
-    request_body: Option<String>,
-    /// Canonical rendering of the success return type.
-    success: String,
-    /// Canonical rendering of the error type.
-    error: String,
+    /// The generated types named after the operation, keyed by what each one is.
+    type_names: BTreeMap<&'static str, String>,
+    /// Parameters keyed by wire name and location: two locations may use one name.
+    params: BTreeMap<(String, &'static str), ParamSurface>,
+    /// The request body, or `None` for a bodyless operation.
+    request_body: Option<ParamSurface>,
+    /// The success return type.
+    success: ResultSurface,
+    /// The error type.
+    error: ResultSurface,
 }
 
-/// A single parameter's surface: its canonical type and whether it is required (required params are
-/// positional method arguments, or fields of the operation's `…Path` struct under
-/// `named_path_params`; optional ones ride in the `…Params` struct).
+/// The surface of one value a request carries, a parameter or the body: its canonical type and
+/// whether it is required. A path parameter is a method argument (or a field of the operation's
+/// `…Path` struct under `named_path_params`). Anything else is a setter on the request builder, so
+/// required-ness decides only whether `send` refuses a request without it.
 struct ParamSurface {
+    /// The generated name a caller sets it by: a setter, or a `…Path` field. `None` for the body and
+    /// for a positional path argument.
+    name: Option<String>,
     ty: String,
     required: bool,
+}
+
+/// An operation's success or error type.
+#[derive(PartialEq, Eq)]
+enum ResultSurface {
+    /// One type, in its canonical rendering (`()` or `None` when there is no body to read).
+    Single(String),
+    /// A per-operation enum: each documented status with its canonical body type. It is
+    /// `#[non_exhaustive]`, so a status documented later breaks no match on it.
+    ByStatus(BTreeMap<String, String>),
+}
+
+impl ResultSurface {
+    /// The statuses `new` documents beyond `self`'s, when that is the only difference.
+    fn added_statuses<'a>(&self, new: &'a ResultSurface) -> Option<Vec<(&'a String, &'a String)>> {
+        let (ResultSurface::ByStatus(old), ResultSurface::ByStatus(new)) = (self, new) else {
+            return None;
+        };
+        old.iter()
+            .all(|(status, ty)| new.get(status) == Some(ty))
+            .then(|| {
+                new.iter()
+                    .filter(|(status, _)| !old.contains_key(*status))
+                    .collect()
+            })
+    }
+}
+
+impl std::fmt::Display for ResultSurface {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResultSurface::Single(ty) => formatter.write_str(ty),
+            ResultSurface::ByStatus(statuses) => {
+                let rendered: Vec<String> = statuses
+                    .iter()
+                    .map(|(status, ty)| format!("{status}: {ty}"))
+                    .collect();
+                write!(formatter, "{{{}}}", rendered.join(", "))
+            }
+        }
+    }
 }
 
 /// A public model type's surface, by generation kind. Only nominal types with real distinct
@@ -77,9 +129,19 @@ struct ParamSurface {
 /// site, so they are compared structurally there rather than as standalone entries.
 enum TypeSurface {
     /// A `struct`: fields keyed by generated field name.
-    Struct(BTreeMap<String, FieldSurface>),
-    /// A string `enum`: the set of variant wire values.
-    Enum(BTreeSet<String>),
+    Struct {
+        fields: BTreeMap<String, FieldSurface>,
+        /// Whether a request carries it, so a caller builds it.
+        sent: bool,
+        /// Whether a response carries it, so a caller reads it.
+        received: bool,
+    },
+    /// A string `enum`: generated variant names keyed by wire value, and whether it is open (it has
+    /// an `Unknown` variant for unlisted values).
+    Enum {
+        variants: BTreeMap<String, String>,
+        open: bool,
+    },
     /// A union enum: variants keyed by generated variant name → canonical payload type.
     Union(BTreeMap<String, String>),
 }
@@ -88,18 +150,22 @@ impl TypeSurface {
     /// A short label for the generation kind, used to report a kind change (`struct` → `enum`, …).
     fn kind_label(&self) -> &'static str {
         match self {
-            TypeSurface::Struct(_) => "struct",
-            TypeSurface::Enum(_) => "enum",
+            TypeSurface::Struct { .. } => "struct",
+            TypeSurface::Enum { .. } => "enum",
             TypeSurface::Union(_) => "union",
         }
     }
 }
 
 /// A struct field's surface: its canonical type and whether it is required. Required-ness matters
-/// because the consumer both reads the field (a required field is `T`, optional is `Option<T>`) and
-/// constructs the value (a newly-required field breaks every existing constructor).
+/// to a consumer that reads the field (a required field is `T`, optional is `Option<T>`) and to one
+/// that builds the value (`build` refuses a model without a required field).
 struct FieldSurface {
+    /// The property it carries, or [`UNDECLARED_MEMBERS`].
+    wire: String,
     ty: String,
+    /// Whether the value is in a `Box`, which a caller moving it out of the struct sees.
+    boxed: bool,
     required: bool,
 }
 
@@ -136,47 +202,81 @@ pub enum ChangeKind {
     OperationRemoved,
     /// The generated method name for an endpoint changed. **Major** — the callable renames.
     MethodRenamed,
-    /// A request body was added to an operation. **Major** — a new required `&T` argument.
+    /// A type named after an operation (its builder, `…Path`, `…Error` or `…Response`) changed its
+    /// name, because another operation took it. **Major**.
+    OperationTypeRenamed,
+    /// A required request body was added to an operation. **Major** — `send` refuses a request
+    /// without it.
     RequestBodyAdded,
-    /// An operation's request body was removed. **Major** — an argument disappears.
+    /// An optional request body was added to an operation. **Minor** — a new setter.
+    OptionalRequestBodyAdded,
+    /// An operation's request body was removed. **Major** — its setter disappears.
     RequestBodyRemoved,
+    /// An operation's request body became required. **Major** — `send` refuses a request without it.
+    RequestBodyMadeRequired,
+    /// An operation's request body became optional. **Minor** — its setter stays the same.
+    RequestBodyMadeOptional,
     /// An operation's request-body type changed. **Major**.
     RequestBodyTypeChanged,
     /// An operation's success return type changed. **Major**.
     SuccessTypeChanged,
+    /// A success status was added to an operation that returns one enum of several. **Minor** — a
+    /// new variant of a `#[non_exhaustive]` enum.
+    SuccessStatusAdded,
     /// An operation's error type changed. **Major**.
     ErrorTypeChanged,
-    /// A new required parameter was added. **Major** — a new required argument or `…Path` field.
+    /// An error status was added to an operation that reports one enum of several. **Minor** — a
+    /// new variant of a `#[non_exhaustive]` enum.
+    ErrorStatusAdded,
+    /// A new required parameter was added. **Major** — a path parameter is a new argument or
+    /// `…Path` field, and `send` refuses a request without any other.
     RequiredParamAdded,
-    /// A new optional parameter was added. **Minor** — a new `…Params` field defaulting to unset.
+    /// A new optional parameter was added. **Minor** — a new setter.
     OptionalParamAdded,
     /// A parameter was removed. **Major**.
     ParamRemoved,
     /// A parameter's type changed. **Major**.
     ParamTypeChanged,
-    /// A parameter's required-ness flipped. **Major** — the method signature changes either way.
-    ParamRequirednessChanged,
+    /// A parameter's setter or `…Path` field changed its name, because another parameter took it.
+    /// **Major** — the old name sets the other parameter.
+    ParamRenamed,
+    /// A parameter became required. **Major** — `send` refuses a request without it.
+    ParamMadeRequired,
+    /// A parameter became optional. **Minor** — its setter stays the same.
+    ParamMadeOptional,
     /// A new public type appeared. **Minor** — additive.
     TypeAdded,
     /// A public type was removed. **Major**.
     TypeRemoved,
     /// A public type's generation kind changed (`struct` ↔ `enum` ↔ `union`). **Major**.
     TypeKindChanged,
-    /// A new optional field was added to a struct. **Minor**.
+    /// A field was added to a struct, optional or in a model only responses carry. **Minor** — the
+    /// struct is `#[non_exhaustive]`.
     FieldAdded,
-    /// A new required field was added to a struct. **Major** — every existing constructor breaks.
+    /// A required field was added to a struct requests already carried. **Major** — `build` refuses the model
+    /// without it.
     RequiredFieldAdded,
     /// A struct field was removed. **Major**.
     FieldRemoved,
     /// A struct field's type changed. **Major**.
     FieldTypeChanged,
-    /// A struct field's required-ness flipped. **Major** — `T` ↔ `Option<T>`.
+    /// A struct field carries another property, which took its name. **Major** — the old name sets
+    /// and reads the other property.
+    FieldPropertyChanged,
+    /// A struct field's required-ness flipped. **Major** — a reader sees `T` ↔ `Option<T>`, and
+    /// `build` refuses a model without a field that became required.
     FieldRequirednessChanged,
+    /// A field became optional in a struct only requests carry. **Minor** — its setter stays the
+    /// same.
+    FieldMadeOptional,
     /// A new variant was added to an enum/union. **Minor** — the documented additive rule (a value a
     /// consumer may now receive), consistent for string enums and unions alike.
     VariantAdded,
     /// A variant was removed from an enum/union. **Major**.
     VariantRemoved,
+    /// An enum variant changed its name, because another value took it. **Major** — the old name
+    /// stands for the other value.
+    VariantRenamed,
     /// A union variant's payload type changed. **Major**.
     VariantTypeChanged,
 }
@@ -186,28 +286,39 @@ impl ChangeKind {
     pub fn impact(self) -> Impact {
         match self {
             ChangeKind::OperationAdded
+            | ChangeKind::OptionalRequestBodyAdded
+            | ChangeKind::RequestBodyMadeOptional
+            | ChangeKind::SuccessStatusAdded
+            | ChangeKind::ErrorStatusAdded
             | ChangeKind::OptionalParamAdded
+            | ChangeKind::ParamMadeOptional
+            | ChangeKind::FieldMadeOptional
             | ChangeKind::TypeAdded
             | ChangeKind::FieldAdded
             | ChangeKind::VariantAdded => Impact::Minor,
             ChangeKind::OperationRemoved
             | ChangeKind::MethodRenamed
+            | ChangeKind::OperationTypeRenamed
             | ChangeKind::RequestBodyAdded
             | ChangeKind::RequestBodyRemoved
+            | ChangeKind::RequestBodyMadeRequired
             | ChangeKind::RequestBodyTypeChanged
             | ChangeKind::SuccessTypeChanged
             | ChangeKind::ErrorTypeChanged
             | ChangeKind::RequiredParamAdded
             | ChangeKind::ParamRemoved
             | ChangeKind::ParamTypeChanged
-            | ChangeKind::ParamRequirednessChanged
+            | ChangeKind::ParamRenamed
+            | ChangeKind::ParamMadeRequired
             | ChangeKind::TypeRemoved
             | ChangeKind::TypeKindChanged
             | ChangeKind::RequiredFieldAdded
             | ChangeKind::FieldRemoved
             | ChangeKind::FieldTypeChanged
+            | ChangeKind::FieldPropertyChanged
             | ChangeKind::FieldRequirednessChanged
             | ChangeKind::VariantRemoved
+            | ChangeKind::VariantRenamed
             | ChangeKind::VariantTypeChanged => Impact::Major,
         }
     }
@@ -218,16 +329,24 @@ impl ChangeKind {
             ChangeKind::OperationAdded => "operation-added",
             ChangeKind::OperationRemoved => "operation-removed",
             ChangeKind::MethodRenamed => "method-renamed",
+            ChangeKind::OperationTypeRenamed => "operation-type-renamed",
             ChangeKind::RequestBodyAdded => "request-body-added",
+            ChangeKind::OptionalRequestBodyAdded => "optional-request-body-added",
             ChangeKind::RequestBodyRemoved => "request-body-removed",
+            ChangeKind::RequestBodyMadeRequired => "request-body-made-required",
+            ChangeKind::RequestBodyMadeOptional => "request-body-made-optional",
             ChangeKind::RequestBodyTypeChanged => "request-body-type-changed",
             ChangeKind::SuccessTypeChanged => "success-type-changed",
+            ChangeKind::SuccessStatusAdded => "success-status-added",
             ChangeKind::ErrorTypeChanged => "error-type-changed",
+            ChangeKind::ErrorStatusAdded => "error-status-added",
             ChangeKind::RequiredParamAdded => "required-param-added",
             ChangeKind::OptionalParamAdded => "optional-param-added",
             ChangeKind::ParamRemoved => "param-removed",
             ChangeKind::ParamTypeChanged => "param-type-changed",
-            ChangeKind::ParamRequirednessChanged => "param-requiredness-changed",
+            ChangeKind::ParamRenamed => "param-renamed",
+            ChangeKind::ParamMadeRequired => "param-made-required",
+            ChangeKind::ParamMadeOptional => "param-made-optional",
             ChangeKind::TypeAdded => "type-added",
             ChangeKind::TypeRemoved => "type-removed",
             ChangeKind::TypeKindChanged => "type-kind-changed",
@@ -235,9 +354,12 @@ impl ChangeKind {
             ChangeKind::RequiredFieldAdded => "required-field-added",
             ChangeKind::FieldRemoved => "field-removed",
             ChangeKind::FieldTypeChanged => "field-type-changed",
+            ChangeKind::FieldPropertyChanged => "field-property-changed",
             ChangeKind::FieldRequirednessChanged => "field-requiredness-changed",
+            ChangeKind::FieldMadeOptional => "field-made-optional",
             ChangeKind::VariantAdded => "variant-added",
             ChangeKind::VariantRemoved => "variant-removed",
+            ChangeKind::VariantRenamed => "variant-renamed",
             ChangeKind::VariantTypeChanged => "variant-type-changed",
         }
     }
@@ -335,11 +457,27 @@ pub(crate) fn build(api: &Api, names: &Names) -> Surface {
             .map(|ident| ident.as_str().to_owned())
             .unwrap_or_else(|| operation.id.0.clone());
 
+        let builder = names.request_builders.get(&operation.id);
+        let type_names = [
+            ("request builder", builder.map(|request| &request.builder)),
+            ("path struct", names.path_structs.get(&operation.id)),
+            ("error type", names.error_types.get(&operation.id)),
+            ("response enum", names.response_enums.get(&operation.id)),
+        ]
+        .into_iter()
+        .filter_map(|(what, ident)| Some((what, ident?.as_str().to_owned())))
+        .collect();
+
         let mut params = BTreeMap::new();
-        for param in &operation.params {
+        for (index, param) in operation.params.iter().enumerate() {
+            let named =
+                param.location != ParamLoc::Path || names.path_structs.contains_key(&operation.id);
             params.insert(
-                param.name.clone(),
+                (param.name.clone(), param.location.as_str()),
                 ParamSurface {
+                    name: builder
+                        .filter(|_| named)
+                        .map(|request| request.params[index].as_str().to_owned()),
                     ty: canon_ty(param.ty, api, names),
                     required: param.required,
                 },
@@ -349,21 +487,28 @@ pub(crate) fn build(api: &Api, names: &Names) -> Surface {
         let request_body = operation
             .request_body
             .as_ref()
-            .and_then(|body| body.ty)
-            .map(|ty| canon_ty(ty, api, names));
+            .and_then(|body| body.ty.map(|ty| (body, ty)))
+            .map(|(body, ty)| ParamSurface {
+                name: None,
+                ty: canon_ty(ty, api, names),
+                required: body.required,
+            });
 
         operations.insert(
             key,
             OpSurface {
                 method_name,
+                type_names,
                 params,
                 request_body,
-                success: success_sig(&operation.responses.success(), api, names),
-                error: error_sig(&operation.responses.error(), api, names),
+                success: success_surface(&operation.responses.success(), api, names),
+                error: error_surface(&operation.responses.error(), api, names),
             },
         );
     }
 
+    let sent = api.request_types();
+    let received = api.response_types();
     let mut types = BTreeMap::new();
     for (id, def) in api.types.iter() {
         let name = match names.types.get(&id) {
@@ -382,23 +527,50 @@ pub(crate) fn build(api: &Api, names: &Names) -> Surface {
                     fields.insert(
                         field_name,
                         FieldSurface {
+                            wire: field.name.wire.clone(),
                             ty: canon_ty(field.ty, api, names),
+                            boxed: field.ty.boxed,
                             required: field.required,
                         },
                     );
                 }
-                TypeSurface::Struct(fields)
+                if let Some(ident) = names.struct_overflow.get(&id) {
+                    let item = match &object.additional {
+                        AdditionalProps::Typed(item) => canon_ty(**item, api, names),
+                        _ => "Value".to_owned(),
+                    };
+                    fields.insert(
+                        ident.as_str().to_owned(),
+                        FieldSurface {
+                            wire: UNDECLARED_MEMBERS.to_owned(),
+                            ty: format!("BTreeMap<String, {item}>"),
+                            boxed: false,
+                            required: false,
+                        },
+                    );
+                }
+                TypeSurface::Struct {
+                    fields,
+                    sent: sent.contains(&id),
+                    received: received.contains(&id),
+                }
             }
             // Only string enums generate a real `pub enum` whose variants are surface. Integer /
             // boolean enums lower to a scalar alias and carry no variant surface — skip them here;
             // they render as their scalar at every use site via `canon_ty`.
             TypeKind::Enum(enumeration) if enumeration.repr == ScalarRepr::String => {
-                let variants = enumeration
+                let variants: BTreeMap<String, String> = enumeration
                     .variants
                     .iter()
                     .map(scalar_value_label)
+                    .map(|value| {
+                        let ident = names.variants.get(&(id, value.clone()));
+                        let ident = ident.map(|ident| ident.as_str().to_owned());
+                        (value.clone(), ident.unwrap_or(value))
+                    })
                     .collect();
-                TypeSurface::Enum(variants)
+                let open = variants.len() > 1 && received.contains(&id);
+                TypeSurface::Enum { variants, open }
             }
             TypeKind::Union(union) => {
                 let mut variants = BTreeMap::new();
@@ -477,42 +649,94 @@ fn diff_operation(key: &str, old: &OpSurface, new: &OpSurface, changes: &mut Vec
                 old.method_name, new.method_name
             ),
         ));
+    } else {
+        for (what, old_name) in &old.type_names {
+            match new.type_names.get(what) {
+                Some(new_name) if new_name != old_name => changes.push(Change::new(
+                    ChangeKind::OperationTypeRenamed,
+                    key,
+                    format!("{what} renamed `{old_name}` -> `{new_name}`"),
+                )),
+                _ => {}
+            }
+        }
     }
     match (&old.request_body, &new.request_body) {
-        (None, Some(ty)) => changes.push(Change::new(
-            ChangeKind::RequestBodyAdded,
+        (None, Some(body)) => changes.push(Change::new(
+            if body.required {
+                ChangeKind::RequestBodyAdded
+            } else {
+                ChangeKind::OptionalRequestBodyAdded
+            },
             key,
-            format!("request body added: `{ty}`"),
+            format!(
+                "{} request body added: `{}`",
+                requiredness(body.required),
+                body.ty
+            ),
         )),
-        (Some(ty), None) => changes.push(Change::new(
+        (Some(body), None) => changes.push(Change::new(
             ChangeKind::RequestBodyRemoved,
             key,
-            format!("request body removed (was `{ty}`)"),
+            format!("request body removed (was `{}`)", body.ty),
         )),
-        (Some(old_ty), Some(new_ty)) if old_ty != new_ty => changes.push(Change::new(
-            ChangeKind::RequestBodyTypeChanged,
-            key,
-            format!("request body type `{old_ty}` -> `{new_ty}`"),
-        )),
-        _ => {}
+        (Some(old_body), Some(new_body)) => {
+            if old_body.ty != new_body.ty {
+                changes.push(Change::new(
+                    ChangeKind::RequestBodyTypeChanged,
+                    key,
+                    format!("request body type `{}` -> `{}`", old_body.ty, new_body.ty),
+                ));
+            }
+            if old_body.required != new_body.required {
+                changes.push(Change::new(
+                    if new_body.required {
+                        ChangeKind::RequestBodyMadeRequired
+                    } else {
+                        ChangeKind::RequestBodyMadeOptional
+                    },
+                    key,
+                    format!("request body now {}", requiredness(new_body.required)),
+                ));
+            }
+        }
+        (None, None) => {}
     }
-    if old.success != new.success {
-        changes.push(Change::new(
+    for (old, new, what, changed, added) in [
+        (
+            &old.success,
+            &new.success,
+            "success",
             ChangeKind::SuccessTypeChanged,
-            key,
-            format!("success type `{}` -> `{}`", old.success, new.success),
-        ));
-    }
-    if old.error != new.error {
-        changes.push(Change::new(
+            ChangeKind::SuccessStatusAdded,
+        ),
+        (
+            &old.error,
+            &new.error,
+            "error",
             ChangeKind::ErrorTypeChanged,
-            key,
-            format!("error type `{}` -> `{}`", old.error, new.error),
-        ));
+            ChangeKind::ErrorStatusAdded,
+        ),
+    ] {
+        match old.added_statuses(new) {
+            Some(statuses) => changes.extend(statuses.into_iter().map(|(status, ty)| {
+                Change::new(
+                    added,
+                    key,
+                    format!("{what} status added: {status} (`{ty}`)"),
+                )
+            })),
+            None if old != new => changes.push(Change::new(
+                changed,
+                key,
+                format!("{what} type `{old}` -> `{new}`"),
+            )),
+            None => {}
+        }
     }
-    for name in keys(&old.params, &new.params) {
-        let location = format!("{key} param `{name}`");
-        match (old.params.get(name), new.params.get(name)) {
+    for param in keys(&old.params, &new.params) {
+        let location = format!("{key} param `{}`", param.0);
+        match (old.params.get(param), new.params.get(param)) {
             (None, Some(param)) => {
                 let kind = if param.required {
                     ChangeKind::RequiredParamAdded
@@ -524,11 +748,7 @@ fn diff_operation(key: &str, old: &OpSurface, new: &OpSurface, changes: &mut Vec
                     location,
                     format!(
                         "{} parameter added: `{}`",
-                        if param.required {
-                            "required"
-                        } else {
-                            "optional"
-                        },
+                        requiredness(param.required),
                         param.ty
                     ),
                 ));
@@ -539,6 +759,15 @@ fn diff_operation(key: &str, old: &OpSurface, new: &OpSurface, changes: &mut Vec
                 format!("parameter removed (was `{}`)", param.ty),
             )),
             (Some(old_param), Some(new_param)) => {
+                if let (Some(old_name), Some(new_name)) = (&old_param.name, &new_param.name) {
+                    if old_name != new_name {
+                        changes.push(Change::new(
+                            ChangeKind::ParamRenamed,
+                            location.clone(),
+                            format!("parameter now set by `{new_name}` (was `{old_name}`)"),
+                        ));
+                    }
+                }
                 if old_param.ty != new_param.ty {
                     changes.push(Change::new(
                         ChangeKind::ParamTypeChanged,
@@ -548,16 +777,13 @@ fn diff_operation(key: &str, old: &OpSurface, new: &OpSurface, changes: &mut Vec
                 }
                 if old_param.required != new_param.required {
                     changes.push(Change::new(
-                        ChangeKind::ParamRequirednessChanged,
+                        if new_param.required {
+                            ChangeKind::ParamMadeRequired
+                        } else {
+                            ChangeKind::ParamMadeOptional
+                        },
                         location,
-                        format!(
-                            "parameter now {}",
-                            if new_param.required {
-                                "required"
-                            } else {
-                                "optional"
-                            }
-                        ),
+                        format!("parameter now {}", requiredness(new_param.required)),
                     ));
                 }
             }
@@ -587,11 +813,35 @@ fn diff_types(old: &Surface, new: &Surface, changes: &mut Vec<Change>) {
 
 fn diff_type(name: &str, old: &TypeSurface, new: &TypeSurface, changes: &mut Vec<Change>) {
     match (old, new) {
-        (TypeSurface::Struct(old_fields), TypeSurface::Struct(new_fields)) => {
-            diff_struct(name, old_fields, new_fields, changes);
+        (
+            TypeSurface::Struct {
+                fields: old_fields,
+                sent: old_sent,
+                received: old_received,
+            },
+            TypeSurface::Struct {
+                fields: new_fields,
+                sent,
+                received,
+            },
+        ) => {
+            // A model that requests start to carry has no caller that builds it yet.
+            let sent = *old_sent && *sent;
+            let received = *old_received || *received;
+            diff_struct(name, old_fields, new_fields, sent, received, changes);
         }
-        (TypeSurface::Enum(old_variants), TypeSurface::Enum(new_variants)) => {
-            diff_variant_set(name, old_variants, new_variants, changes);
+        (
+            TypeSurface::Enum {
+                variants: old_variants,
+                open: old_open,
+            },
+            TypeSurface::Enum {
+                variants: new_variants,
+                open,
+            },
+        ) => {
+            let open = *old_open && *open;
+            diff_variant_set(name, old_variants, new_variants, open, changes);
         }
         (TypeSurface::Union(old_variants), TypeSurface::Union(new_variants)) => {
             diff_union(name, old_variants, new_variants, changes);
@@ -612,13 +862,15 @@ fn diff_struct(
     name: &str,
     old: &BTreeMap<String, FieldSurface>,
     new: &BTreeMap<String, FieldSurface>,
+    sent: bool,
+    received: bool,
     changes: &mut Vec<Change>,
 ) {
     for field in keys(old, new) {
         let location = format!("{name}.{field}");
         match (old.get(field), new.get(field)) {
             (None, Some(field_surface)) => {
-                let kind = if field_surface.required {
+                let kind = if field_surface.required && sent {
                     ChangeKind::RequiredFieldAdded
                 } else {
                     ChangeKind::FieldAdded
@@ -628,11 +880,7 @@ fn diff_struct(
                     location,
                     format!(
                         "{} field added: `{}`",
-                        if field_surface.required {
-                            "required"
-                        } else {
-                            "optional"
-                        },
+                        requiredness(field_surface.required),
                         field_surface.ty
                     ),
                 ));
@@ -643,6 +891,24 @@ fn diff_struct(
                 format!("field removed (was `{}`)", field_surface.ty),
             )),
             (Some(old_field), Some(new_field)) => {
+                if old_field.wire != new_field.wire {
+                    changes.push(Change::new(
+                        ChangeKind::FieldPropertyChanged,
+                        location.clone(),
+                        format!(
+                            "field now carries `{}` (was `{}`)",
+                            new_field.wire, old_field.wire
+                        ),
+                    ));
+                }
+                if received && old_field.boxed != new_field.boxed {
+                    let boxed = if new_field.boxed { "now" } else { "no longer" };
+                    changes.push(Change::new(
+                        ChangeKind::FieldTypeChanged,
+                        location.clone(),
+                        format!("field value is {boxed} in a `Box`"),
+                    ));
+                }
                 if old_field.ty != new_field.ty {
                     changes.push(Change::new(
                         ChangeKind::FieldTypeChanged,
@@ -652,16 +918,13 @@ fn diff_struct(
                 }
                 if old_field.required != new_field.required {
                     changes.push(Change::new(
-                        ChangeKind::FieldRequirednessChanged,
+                        if new_field.required || received {
+                            ChangeKind::FieldRequirednessChanged
+                        } else {
+                            ChangeKind::FieldMadeOptional
+                        },
                         location,
-                        format!(
-                            "field now {}",
-                            if new_field.required {
-                                "required"
-                            } else {
-                                "optional"
-                            }
-                        ),
+                        format!("field now {}", requiredness(new_field.required)),
                     ));
                 }
             }
@@ -672,23 +935,41 @@ fn diff_struct(
 
 fn diff_variant_set(
     name: &str,
-    old: &BTreeSet<String>,
-    new: &BTreeSet<String>,
+    old: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+    open: bool,
     changes: &mut Vec<Change>,
 ) {
-    for variant in new.difference(old) {
-        changes.push(Change::new(
-            ChangeKind::VariantAdded,
-            name,
-            format!("variant added: `{variant}`"),
-        ));
-    }
-    for variant in old.difference(new) {
-        changes.push(Change::new(
-            ChangeKind::VariantRemoved,
-            name,
-            format!("variant removed: `{variant}`"),
-        ));
+    for variant in keys(old, new) {
+        match (old.get(variant), new.get(variant)) {
+            (None, Some(ident)) => {
+                changes.push(Change::new(
+                    ChangeKind::VariantAdded,
+                    name,
+                    format!("variant added: `{variant}`"),
+                ));
+                if open && ident == "Unknown" {
+                    changes.push(Change::new(
+                        ChangeKind::VariantRenamed,
+                        name,
+                        format!("`Unknown` now stands for `{variant}` (was any unlisted value)"),
+                    ));
+                }
+            }
+            (Some(_), None) => changes.push(Change::new(
+                ChangeKind::VariantRemoved,
+                name,
+                format!("variant removed: `{variant}`"),
+            )),
+            (Some(old_ident), Some(new_ident)) if old_ident != new_ident => {
+                changes.push(Change::new(
+                    ChangeKind::VariantRenamed,
+                    name,
+                    format!("variant for `{variant}` renamed `{old_ident}` -> `{new_ident}`"),
+                ));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -720,11 +1001,19 @@ fn diff_union(
     }
 }
 
+fn requiredness(required: bool) -> &'static str {
+    if required {
+        "required"
+    } else {
+        "optional"
+    }
+}
+
 /// The sorted union of two maps' keys — the deterministic traversal spine of every diff.
-fn keys<'a, V>(
-    old: &'a BTreeMap<String, V>,
-    new: &'a BTreeMap<String, V>,
-) -> impl Iterator<Item = &'a String> {
+fn keys<'a, K: Ord, V>(
+    old: &'a BTreeMap<K, V>,
+    new: &'a BTreeMap<K, V>,
+) -> impl Iterator<Item = &'a K> {
     old.keys()
         .chain(new.keys())
         .collect::<BTreeSet<_>>()
@@ -739,7 +1028,7 @@ fn canon_ty(ty: Ty, api: &Api, names: &Names) -> String {
         Some(TypeKind::Enum(_)) if names.consts.contains_key(&ty.id) => "String".to_owned(),
         Some(TypeKind::Struct(object)) if names.inline.contains_key(&ty.id) => {
             match &object.additional {
-                crate::ir::AdditionalProps::Typed(value) => {
+                AdditionalProps::Typed(value) => {
                     format!("BTreeMap<String, {}>", canon_ty(**value, api, names))
                 }
                 _ => nominal_name(ty, names),
@@ -757,7 +1046,14 @@ fn canon_ty(ty: Ty, api: &Api, names: &Names) -> String {
         Some(TypeKind::Tuple(items)) => {
             let rendered: Vec<String> = items
                 .iter()
-                .map(|item| canon_ty(*item, api, names))
+                .map(|item| {
+                    let ty = canon_ty(*item, api, names);
+                    if item.boxed {
+                        format!("Box<{ty}>")
+                    } else {
+                        ty
+                    }
+                })
                 .collect();
             format!("({})", rendered.join(", "))
         }
@@ -783,44 +1079,32 @@ fn nominal_name(ty: Ty, names: &Names) -> String {
         .unwrap_or_else(|| "Unknown".to_owned())
 }
 
-/// Render an operation's success shape to a stable string.
-fn success_sig(shape: &SuccessShape, api: &Api, names: &Names) -> String {
+fn success_surface(shape: &SuccessShape, api: &Api, names: &Names) -> ResultSurface {
     match shape {
-        SuccessShape::Unit => "()".to_owned(),
-        SuccessShape::Plain(ty) => canon_ty(*ty, api, names),
-        SuccessShape::Enum(entries) => status_enum_sig("Success", entries, api, names),
+        SuccessShape::Unit => ResultSurface::Single("()".to_owned()),
+        SuccessShape::Plain(ty) => ResultSurface::Single(canon_ty(*ty, api, names)),
+        SuccessShape::Enum(entries) => by_status(entries, api, names),
     }
 }
 
-/// Render an operation's error shape to a stable string.
-fn error_sig(shape: &ErrorShape, api: &Api, names: &Names) -> String {
+fn error_surface(shape: &ErrorShape, api: &Api, names: &Names) -> ResultSurface {
     match shape {
-        ErrorShape::None => "None".to_owned(),
-        ErrorShape::Single(ty) => canon_ty(*ty, api, names),
-        ErrorShape::Enum(entries) => status_enum_sig("Error", entries, api, names),
+        ErrorShape::None => ResultSurface::Single("None".to_owned()),
+        ErrorShape::Single(ty) => ResultSurface::Single(canon_ty(*ty, api, names)),
+        ErrorShape::Enum(entries) => by_status(entries, api, names),
     }
 }
 
-/// Render a multi-status success/error enum shape: the per-status body types in the IR's
-/// pre-sorted decode/classification precedence, so it is deterministic and reflects the generated
-/// enum's structure.
-fn status_enum_sig(
-    tag: &str,
-    entries: &[(StatusSpec, Option<Ty>)],
-    api: &Api,
-    names: &Names,
-) -> String {
-    let rendered: Vec<String> = entries
-        .iter()
-        .map(|(status, body)| {
-            let ty = match body {
-                Some(ty) => canon_ty(*ty, api, names),
-                None => "()".to_owned(),
-            };
-            format!("{}:{ty}", status_label(*status))
-        })
-        .collect();
-    format!("{tag}{{{}}}", rendered.join(", "))
+fn by_status(entries: &[(StatusSpec, Option<Ty>)], api: &Api, names: &Names) -> ResultSurface {
+    ResultSurface::ByStatus(
+        entries
+            .iter()
+            .map(|(status, body)| {
+                let ty = body.map_or_else(|| "()".to_owned(), |ty| canon_ty(ty, api, names));
+                (status_label(*status), ty)
+            })
+            .collect(),
+    )
 }
 
 fn status_label(status: StatusSpec) -> String {

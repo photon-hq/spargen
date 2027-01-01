@@ -73,7 +73,8 @@ pub use dispatch::{
     read_success_body, send, sent_idempotency_key, unexpected_status, StatusSpec,
 };
 pub use error::{
-    Error, ProtocolError, RedirectError, RequestError, TimeoutError, TimeoutKind, TransportError,
+    BuildError, Error, ProtocolError, RedirectError, RequestError, TimeoutError, TimeoutKind,
+    TransportError,
 };
 pub use header::{parse_header, require_header, HeaderError, HeaderShape};
 pub use json::{

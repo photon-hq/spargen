@@ -60,8 +60,8 @@ pub enum PathSegment {
     Param(String),
 }
 
-/// One API operation. Required parameters become positional method arguments; optional ones
-/// travel in a per-operation `…Params` struct deriving `Default`.
+/// One API operation. Its path parameters become method arguments; the request body and every other
+/// parameter become setters on the request builder the method returns.
 #[derive(Debug, Clone)]
 pub struct Operation {
     /// The operation identifier.
@@ -133,8 +133,8 @@ pub struct Parameter {
     /// `deprecated` → `#[deprecated]`.
     pub deprecated: bool,
     /// The rendered `default` value, if the parameter schema declared one. Documented in rustdoc
-    /// (never serde-wired: a params struct is only serialized, and a server-side default means the
-    /// client may legitimately omit the value).
+    /// (never sent by the client: a server-side default means the caller may legitimately omit the
+    /// value).
     pub default_display: Option<String>,
 }
 
@@ -147,6 +147,19 @@ pub enum ParamLoc {
     QueryString,
     Header,
     Cookie,
+}
+
+impl ParamLoc {
+    /// The OAS `in` token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParamLoc::Path => "path",
+            ParamLoc::Query => "query",
+            ParamLoc::QueryString => "querystring",
+            ParamLoc::Header => "header",
+            ParamLoc::Cookie => "cookie",
+        }
+    }
 }
 
 /// The serialization style of a parameter (matrix: Parameters → S).

@@ -26,8 +26,7 @@ pub struct Scope {
 pub struct Collision {
     /// The contested identifier.
     pub ident: String,
-    /// The position that kept the natural spelling (`None` when it was reserved rather than
-    /// allocated).
+    /// The position that kept the natural spelling (`None` when it is itself a disambiguated one).
     pub first: Option<JsonPointer>,
     /// The position that would have received a hash-suffixed spelling.
     pub other: JsonPointer,
@@ -42,18 +41,14 @@ impl Scope {
         }
     }
 
+    /// Keep `name` from ever being allocated: something the document does not name already has it.
+    pub fn reserve(&mut self, name: &str) {
+        self.used.insert(name.to_owned());
+    }
+
     /// The collisions recorded by a strict scope, in allocation order.
     pub fn take_collisions(&mut self) -> Vec<Collision> {
         std::mem::take(&mut self.collisions)
-    }
-
-    /// Mark the escaped spelling of `hint` as occupied without disambiguating it.
-    ///
-    /// This is used when a binding is already part of an externally-derived surface and later
-    /// generator-owned bindings must yield to it.
-    pub fn reserve(&mut self, hint: &str, role: IdentRole) {
-        let ident = super::escape(hint, role);
-        self.used.insert(ident.as_str().to_owned());
     }
 
     /// Allocate a unique identifier for `hint` in `role`. If the cased/escaped name is already
@@ -114,18 +109,6 @@ mod tests {
     use crate::diag::JsonPointer;
 
     use super::{IdentRole, Scope};
-
-    #[test]
-    fn allocation_yields_to_reserved_identifier() {
-        let pointer = JsonPointer::from("/paths/~1files/get");
-        let mut scope = Scope::default();
-        scope.reserve("path", IdentRole::Param);
-
-        let allocated = scope.alloc("path", IdentRole::Param, &pointer);
-
-        assert_ne!(allocated.as_str(), "path");
-        assert!(allocated.as_str().starts_with("path_"));
-    }
 
     #[test]
     fn strict_scope_records_collisions_and_stays_injective() {

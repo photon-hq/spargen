@@ -96,7 +96,7 @@ pub fn generate(
     let tokens = quote! {
         #[allow(unused_imports)]
         pub use support::{
-            AuthError, Credential, Error, ExecuteFuture, ExposeSecret, HttpBackend, LinkPaginator,
+            AuthError, BuildError, Credential, Error, ExecuteFuture, ExposeSecret, HttpBackend, LinkPaginator,
             Middleware, MiddlewareBackend, Next, ReqwestBackend, ResponseValue, RetryBackend,
             RetryOutcome, RetryPolicy, SecretString, SentIdempotencyKey, TokenFuture, TokenProvider,
             TransportError, exponential_backoff, next_link,

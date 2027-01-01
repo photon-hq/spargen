@@ -130,15 +130,16 @@ use secrecy::SecretString;
 let client = Client::new("https://api.example.com")?
     .with_credential("bearerAuth", Credential::Bearer(SecretString::from("token")));
 
-// One async method per operation. Required parameters are positional; optional parameters
-// live in a per-operation `…Params` struct that derives `Default`.
-let pets = client
-    .list_pets(api::ListPetsParams { limit: Some(20), ..Default::default() })
-    .await?;
+// One method per operation. It returns a request: set its parameters, then send it.
+let pets = client.list_pets().limit(20).send().await?;
 let pets: Vec<types::Pet> = pets.into_inner(); // ResponseValue<T> → T
 
-// A path parameter is positional. Errors are a closed taxonomy of `Error<E>`.
-let pet = client.get_pet("1".to_owned()).await?.into_inner();
+// A model a request carries has a builder.
+let new_pet = types::NewPet::builder().name("Bella".to_owned()).build()?;
+client.create_pet().body(&new_pet).send().await?;
+
+// Path parameters are the method's own arguments. Errors are a closed taxonomy of `Error<E>`.
+let pet = client.get_pet("1".to_owned()).send().await?.into_inner();
 assert_eq!(pet.status, types::Status::Available);
 # Ok(())
 # }
@@ -147,8 +148,13 @@ assert_eq!(pet.status, types::Status::Available);
 Key points of the surface:
 
 - `Client::new(base_url)` / `Client::with_client(reqwest::Client, base_url)`.
-- One `async` method per operation returning `Result<ResponseValue<T>, Error<E>>`;
+- One method per operation, taking its path parameters and returning a request with a setter per
+  other parameter and for the body. `send().await` gives a `Result<ResponseValue<T>, Error<E>>`;
   `.into_inner()` unwraps the decoded body.
+- `types::Model::builder()` for every model a request carries: a setter per field, then `build()`.
+- A required value left unset, by a request or by a model, is refused by name before anything is
+  sent, so an API that stops requiring a value, or adds an optional one, changes none of your calls
+  (see [Feature Support](./support-matrix.md#request-builders)).
 - `Client::with_credential(scheme, credential)` registers static secrets (via `secrecy`) or async
   token providers. Operation `security` requirements pick the first satisfiable alternative and
   attach bearer/basic/apiKey credentials; a missing required credential is a

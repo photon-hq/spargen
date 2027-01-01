@@ -6,13 +6,15 @@ operations (3):
   create_pets
   list_pets
   show_pet_by_id
-types (14):
+types (16):
   BlockingClient
   Client
+  CreatePetsBuilder
   CreatePetsError
+  ListPetsBuilder
   ListPetsError
-  ListPetsParams
   ListPetsStatus200Headers
+  ShowPetByIdBuilder
   ShowPetByIdError
   types::Error
   types::Pet

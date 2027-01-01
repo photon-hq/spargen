@@ -60,8 +60,8 @@ fn summary(report: &Report) -> String {
 }
 
 /// Parse a generated module with `syn` and render its consumer-visible API surface: the sorted set
-/// of operation method names (the `pub async fn`s on the crate-root `Client`/`BlockingClient`
-/// impls) and the sorted set of public type names (model types in the `types` module, qualified
+/// of operation method names (the `pub fn`s on the crate-root `Client`/`BlockingClient` impls that
+/// return a request builder) and the sorted set of public type names (model types in the `types` module, qualified
 /// `types::Name`, plus crate-root public type definitions). The embedded `support` runtime module
 /// is skipped, and `use` re-exports are not type definitions — so only genuinely generated surface
 /// is captured. Derived from the emitted source (the `surface` subsystem is crate-private), it is
@@ -80,11 +80,12 @@ fn api_surface(source: &str) -> String {
                     continue;
                 }
                 if let Some((_, items)) = &module.content {
-                    // The private lint-scope wrapper re-exports BlockingClient at the generated
-                    // root, so treat its public definitions as root surface rather than exposing
-                    // an implementation-detail module path in the snapshot.
+                    // The private lint-scope wrappers re-export BlockingClient and the request
+                    // builders at the generated root, so treat their public definitions as root
+                    // surface rather than exposing an implementation-detail module path in the
+                    // snapshot.
                     let module_name = module.ident.to_string();
-                    let prefix = if module.ident == "__spargen_blocking" {
+                    let prefix = if module_name.starts_with("__spargen_") {
                         ""
                     } else {
                         module_name.as_str()
@@ -92,13 +93,14 @@ fn api_surface(source: &str) -> String {
                     collect_module_types(items, prefix, &mut types);
                 }
             }
-            // Crate-root impls are the `Client`/`BlockingClient` inherent impls: their `pub async
-            // fn`s are the operation methods (constructors/accessors are non-async `pub fn`). The
-            // blocking mirror shares method names, so the set dedupes to one entry per operation.
+            // Crate-root impls are the `Client`/`BlockingClient` inherent impls: their `pub fn`s
+            // returning a `…Builder` are the operation methods (constructors and accessors return
+            // something else). The blocking mirror shares method names, so the set dedupes to one
+            // entry per operation.
             syn::Item::Impl(imp) => {
                 for impl_item in &imp.items {
                     if let syn::ImplItem::Fn(func) = impl_item {
-                        if is_pub(&func.vis) && func.sig.asyncness.is_some() {
+                        if is_pub(&func.vis) && returns_builder(&func.sig) {
                             operations.insert(func.sig.ident.to_string());
                         }
                     }
@@ -174,6 +176,19 @@ fn collect_module_types(items: &[syn::Item], prefix: &str, types: &mut BTreeSet<
             _ => {}
         }
     }
+}
+
+fn returns_builder(signature: &syn::Signature) -> bool {
+    let syn::ReturnType::Type(_, ty) = &signature.output else {
+        return false;
+    };
+    let syn::Type::Path(ty) = &**ty else {
+        return false;
+    };
+    ty.path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident.to_string().ends_with("Builder"))
 }
 
 fn is_pub(vis: &syn::Visibility) -> bool {

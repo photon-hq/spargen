@@ -252,6 +252,32 @@ impl std::fmt::Display for MessageError {
 
 impl std::error::Error for MessageError {}
 
+/// A model builder's `build` found a required field unset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildError {
+    field: &'static str,
+}
+
+impl BuildError {
+    /// The required field `field`, by its wire name, was not set.
+    pub fn missing_field(field: &'static str) -> Self {
+        Self { field }
+    }
+
+    /// The wire name of the field that was not set.
+    pub fn field(&self) -> &str {
+        self.field
+    }
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the required field `{}` was not set", self.field)
+    }
+}
+
+impl std::error::Error for BuildError {}
+
 /// Request-construction failure (taxonomy #1).
 #[derive(Debug)]
 pub struct RequestError {
@@ -377,7 +403,7 @@ mod tests {
 
     use crate::ResponseValue;
 
-    use super::{Error, TimeoutError, TimeoutKind};
+    use super::{BuildError, Error, TimeoutError, TimeoutKind};
 
     fn timeout(idempotency_key: Option<&str>) -> TimeoutError {
         TimeoutError {
@@ -417,6 +443,16 @@ mod tests {
         assert!(matches!(&widened, Error::Timeout(error) if error.kind() == TimeoutKind::Total));
         assert_eq!(widened.idempotency_key(), Some("key-1"));
         assert_eq!(widened.to_string(), "Total timeout elapsed");
+    }
+
+    #[test]
+    fn build_error_names_the_missing_field() {
+        let error = BuildError::missing_field("displayName");
+        assert_eq!(error.field(), "displayName");
+        assert_eq!(
+            error.to_string(),
+            "the required field `displayName` was not set"
+        );
     }
 
     #[test]

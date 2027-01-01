@@ -35,16 +35,16 @@
 //!
 //! Schemes the `Link` header cannot express — an opaque cursor or a `next_offset` field in the
 //! response body — are driven by the caller with a small loop over the ordinary generated operation
-//! method, using the fluent parameter setters to advance the cursor:
+//! method, using the request's setters to advance the cursor:
 //!
 //! ```ignore
 //! let mut cursor: Option<String> = None;
 //! loop {
-//!     let mut params = ListThingsParams::default();
+//!     let mut request = client.list_things();
 //!     if let Some(c) = &cursor {
-//!         params = params.cursor(c.clone());
+//!         request = request.cursor(c.clone());
 //!     }
-//!     let page = client.list_things(params).await?.into_inner();
+//!     let page = request.send().await?.into_inner();
 //!     handle(&page.items);
 //!     match page.next_cursor {
 //!         Some(next) => cursor = Some(next), // more pages

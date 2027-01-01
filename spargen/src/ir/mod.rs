@@ -12,6 +12,8 @@ mod media;
 mod operation;
 mod types;
 
+use std::collections::BTreeSet;
+
 use indexmap::IndexMap;
 
 pub use auth::{
@@ -89,6 +91,58 @@ impl Api {
         self.operations
             .iter()
             .any(|operation| operation.responses.stream_success().is_some())
+    }
+
+    /// The types a caller sends: everything reachable from a parameter or a request body.
+    pub fn request_types(&self) -> BTreeSet<TypeId> {
+        self.types
+            .reachable(self.operations.iter().flat_map(|operation| {
+                let body = operation
+                    .request_body
+                    .as_ref()
+                    .and_then(|body| body.ty.map(|ty| ty.id));
+                body.into_iter()
+                    .chain(operation.params.iter().map(|param| param.ty.id))
+            }))
+    }
+
+    /// The types an XML request or response body reaches.
+    pub fn xml_types(&self) -> BTreeSet<TypeId> {
+        self.types
+            .reachable(self.operations.iter().flat_map(|operation| {
+                let request = operation
+                    .request_body
+                    .as_ref()
+                    .filter(|body| body.media == MediaType::Xml)
+                    .and_then(|body| body.ty);
+                let responses = operation
+                    .responses
+                    .by_status
+                    .iter()
+                    .map(|(_, response)| response)
+                    .chain(operation.responses.default.as_ref())
+                    .filter(|response| response.media == Some(MediaType::Xml))
+                    .filter_map(|response| response.body);
+                request.into_iter().chain(responses).map(|ty| ty.id)
+            }))
+    }
+
+    /// The types a caller receives: everything reachable from a response body or header.
+    pub fn response_types(&self) -> BTreeSet<TypeId> {
+        self.types
+            .reachable(self.operations.iter().flat_map(|operation| {
+                operation
+                    .responses
+                    .by_status
+                    .iter()
+                    .map(|(_, response)| response)
+                    .chain(operation.responses.default.as_ref())
+                    .flat_map(|response| {
+                        let body = response.body.map(|ty| ty.id);
+                        body.into_iter()
+                            .chain(response.headers.iter().map(|header| header.ty.id))
+                    })
+            }))
     }
 }
 
